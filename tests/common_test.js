@@ -6,7 +6,8 @@
 // harness and by hand-edited dconf). a non-array value crashed the prefs
 // dialog at `wshos.forEach is not a function`.
 
-import { parseOverrides } from '../common.js'
+import * as Common from '../common.js'
+const { parseOverrides } = Common
 
 let failures = 0
 
@@ -68,6 +69,85 @@ function check(label, condition, detail = '') {
         Object.keys(parseOverrides('')).length === 0)
     check('undefined returns empty object',
         Object.keys(parseOverrides(undefined)).length === 0)
+}
+
+// #8: reorderOverrideRule moves rules cleanly within an app section
+{
+    const ov = { code: [{ title: 'A' }, { title: 'B' }, { title: 'C' }] }
+    const ok = typeof Common.reorderOverrideRule === 'function' &&
+        Common.reorderOverrideRule(ov, 'code', 2, 0) === true
+    check('#8: reorderOverrideRule moves item to target index',
+        ok && ov.code.map((r) => r.title).join(',') === 'C,A,B',
+        JSON.stringify(ov.code))
+    check('#8: reorderOverrideRule rejects out-of-bounds index',
+        typeof Common.reorderOverrideRule === 'function' &&
+        Common.reorderOverrideRule(ov, 'code', 0, 99) === false)
+
+    const ovApps = { a: [{ action: 'IGNORE' }], b: [{ action: 'RESTORE' }], c: [{ action: 'IGNORE' }] }
+    const reordered = typeof Common.reorderOverrideApp === 'function'
+        ? Common.reorderOverrideApp(ovApps, 'c', 'a')
+        : null
+    check('#8: reorderOverrideApp reorders app keys cleanly',
+        reordered && Object.keys(reordered).join(',') === 'c,a,b',
+        JSON.stringify(reordered ? Object.keys(reordered) : null))
+}
+
+// #66: validateRegexPattern validates syntax safely
+{
+    const ok = typeof Common.validateRegexPattern === 'function'
+    check('#66: valid regex accepted',
+        ok && Common.validateRegexPattern('.* - Work - VS Code$').valid === true)
+    check('#66: invalid regex rejected with error',
+        ok && Common.validateRegexPattern('[unclosed').valid === false)
+}
+
+// #7/#23: formatOverrideOptionsSummary summarizes per-override options
+{
+    const ok = typeof Common.formatOverrideOptionsSummary === 'function'
+    const summary = ok
+        ? Common.formatOverrideOptionsSummary({
+            match_properties: ['workspace', 'frame_rect'],
+            settle_delay_ms: 1500,
+        })
+        : ''
+    check('#7/#23: formatOverrideOptionsSummary lists attrs and delay',
+        summary.includes('2/') && summary.includes('1500ms'),
+        summary)
+}
+
+// #12: scoreTitleAgainstSaved evaluates arbitrary wm_class + title + threshold
+{
+    const ok = typeof Common.scoreTitleAgainstSaved === 'function'
+    const saved = [
+        { occupied: 1, props: { wm_class: 'code', title: 'main.ts - Work - VS Code', configs: [] } },
+        { occupied: null, props: { wm_class: 'code', title: 'todo.md - Notes - VS Code', configs: [] } },
+    ]
+    const overrides = {
+        code: [{ title: '.* - Work - VS Code$', match_type: 'regex', action: 'RESTORE', threshold: 0.5 }],
+    }
+    const res = ok
+        ? Common.scoreTitleAgainstSaved('code', 'app.ts - Work - VS Code', saved, overrides, 'IGNORE', 0.6)
+        : null
+    check('#12: scoreTitleAgainstSaved matches regex override and ranks saved slots',
+        res && res.matchedRule?.action === 'RESTORE' &&
+        res.candidates.length === 2 &&
+        res.candidates[0].title === 'main.ts - Work - VS Code' &&
+        res.candidates[0].matches === true,
+        JSON.stringify(res))
+
+    // arbitrary wm_class with no saved windows still evaluates cleanly
+    const resAny = ok
+        ? Common.scoreTitleAgainstSaved('custom.App', 'Hello World', saved, overrides, 'IGNORE', 0.7)
+        : null
+    check('#12: scoreTitleAgainstSaved supports arbitrary wm_class',
+        resAny && resAny.candidates.length === 0 && resAny.effectiveAction === 'IGNORE',
+        JSON.stringify(resAny))
+}
+
+// #50: show-indicator setting key is configured for prefs binding
+{
+    check('#50: SETTINGS_CONFIG includes show-indicator',
+        Common.SETTINGS_CONFIG.some((c) => c.key === 'show-indicator'))
 }
 
 if (failures > 0) {

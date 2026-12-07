@@ -18,41 +18,24 @@ import time
 import datetime
 import pytest
 from vmtest import (
-    WindowControlClient, ExtensionState, PositionAssertion, TilePosition,
+    PositionAssertion, TilePosition,
     wait_for_settle, move_to_monitor_and_tile,
     start_windowbot, kill_windowbot, find_windowbot_window,
     get_all_monitor_details, dump_window_details,
-    poll_until
+    wait_for_monitor_count,
 )
+
 
 def log(msg):
     print(f"[{datetime.datetime.now().strftime('%H:%M:%S.%f')}] {msg}")
 
-def wait_for_monitor_count(client, count, timeout=10):
-    """Wait until monitor count equals expected count."""
-    def check():
-        monitors = get_all_monitor_details(refresh=True)
-        return len(monitors) == count
-    
-    if not poll_until(check, timeout=timeout):
-        monitors = get_all_monitor_details(refresh=True)
-        raise RuntimeError(f"Timeout waiting for monitor count {count}. Current: {len(monitors)}")
 
-def test_monitors_hotplug():
+def test_monitors_hotplug(wc_client, ext_state):
     log("=== Monitor Hotplug Integration Test ===")
-    
-    client = WindowControlClient()
-    ext_state = ExtensionState()
+    client = wc_client
 
-    # Ensure clean state
-    log(">>> Cleanup & Setup")
-    ext_state.clear_all()
-    # Disable all secondary monitors to start with single monitor
-    client.set_monitor_enabled("Virtual-2", False)
-    client.set_monitor_enabled("Virtual-3", False)
-    wait_for_monitor_count(client, 1)
-    
-    ext_state.enable_debug_logging(True)
+    # clean_state already resets dconf, ensures single-monitor baseline, and enables extension
+    wait_for_monitor_count(1)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -77,7 +60,7 @@ def test_monitors_hotplug():
         # 3. Enable secondary monitor (Virtual-2)
         log(">>> Enabling Secondary Monitor (Virtual-2)")
         client.set_monitor_enabled("Virtual-2", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         
         # Re-evaluate primary/secondary indices after enable
         primary = client.get_primary_monitor_index()
@@ -109,7 +92,7 @@ def test_monitors_hotplug():
         # 5. Disable secondary monitor (Virtual-2)
         log(">>> Disabling Secondary Monitor (Virtual-2)")
         client.set_monitor_enabled("Virtual-2", False)
-        wait_for_monitor_count(client, 1)
+        wait_for_monitor_count(1)
         wait_for_settle(2.0)
         
         # Re-eval Primary
@@ -122,7 +105,7 @@ def test_monitors_hotplug():
         # 6. Enable secondary monitor (Virtual-2)
         log(">>> Enabling Secondary Monitor (Virtual-2) (Restore Check)")
         client.set_monitor_enabled("Virtual-2", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(2.0)
         
         # Re-eval
@@ -153,7 +136,7 @@ def test_monitors_hotplug():
         log(">>> Cleanup for final check")
         kill_windowbot(pid)
         client.set_monitor_enabled("Virtual-2", False)
-        wait_for_monitor_count(client, 1)
+        wait_for_monitor_count(1)
         
         # 10. Start without secondary
         log(">>> Start without Secondary")

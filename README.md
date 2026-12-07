@@ -16,9 +16,23 @@ smart-auto-move is a Gnome Shell extension which keeps track of all application 
 
 ![screenshot: overrides preferences](docs/screenshot-overrides.png)
 
+## how it works (and how it differs from session managers)
+
+smart-auto-move does **not** launch applications for you. instead, it remembers
+each window's monitor, workspace, position, size, maximized/minimized/fullscreen
+state, and always-on-top state across restarts, logouts, and reboots. whenever
+you reopen an application (manually or via your desktop autostart/session
+manager), smart-auto-move moves and resizes its windows back to where you last
+left them.
+
+if you want apps launched automatically after logout or reboot, pair
+smart-auto-move with your desktop's autostart entries or a session launcher.
+
 ## getting started
 
-most settings can be modified via the extension preferences dialog.
+most settings can be modified via the extension preferences dialog (or via the
+optional **Show Top Bar Indicator** icon in the GNOME top bar, which provides
+quick access to Preferences, **Freeze Saves**, and cleanup).
 
 ### defaults
 
@@ -32,17 +46,21 @@ after you've dialed in your overrides, the learning apparatus can be paused. ena
 
 ### overrides
 
-to create an override, visit the **Saved Windows** tab.
+to create an override, visit the **Saved Windows** tab and click **Override**
+(which opens the rule editor pre-filled with that window, where you can choose
+Exact title, Regex, or Any window), or visit the **Overrides** tab and use
+**Add Application**, **Choose Window**, or **Add Manual Rule**.
 
-to create an override for a specific window, click **OVERRIDE**.
+in the **Overrides** tab you can:
 
-to create an override for an entire application, click **OVERRIDE (ANY)**.
-
-after you've created an override, visit the **Overrides** tab.
-
-you can change the IGNORE/RESTORE behavior here for apps and windows.
-
-for applications, a custom **Match Threshold** can be set.
+- choose `IGNORE`, `RESTORE`, or `DEFAULT` per app or window rule
+- match titles by **Exact** title, **Regex** pattern (e.g. `.* - WorkProject - Visual Studio Code$`), or **Any** window
+- drag-and-drop rows by the drag handle to reorder rule priority within each app
+- click **Edit** on any rule to configure per-override **Match Threshold**,
+  per-app **Startup Delay** (`settle_delay_ms`) and **Max Wait** (`max_wait_ms`),
+  and which **Attributes to Restore** (`match_properties`)
+- click **Test Title Score** to test any `wm_class` and candidate title against
+  your saved windows and overrides with a live threshold slider
 
 ## upgrading
 
@@ -125,7 +143,7 @@ $ dconf write /org/gnome/shell/extensions/smart-auto-move/sync-mode "'RESTORE'"
 $ dconf write /org/gnome/shell/extensions/smart-auto-move/overrides \''{"firefox": [{"title": "Firefox - Choose User Profile", "action": "IGNORE"}], "org.gnome.Nautilus": [{"action": "IGNORE"}]}'\'
 ```
 
-an override rule may also set a per-app `threshold` (match threshold) and `match_properties` (which window properties to restore, e.g. `["workspace"]`).
+an override rule may also set a per-app `threshold` (match threshold), `match_type` (`"exact"` or `"regex"`), `title_regex`, `settle_delay_ms`, `max_wait_ms`, and `match_properties` (which window properties to restore, e.g. `["workspace", "frame_rect"]`).
 
 show all saved firefox windows (N.B. `jq` will fail if window title contains `\`):
 

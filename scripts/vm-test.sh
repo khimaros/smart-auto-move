@@ -1,485 +1,456 @@
 #!/bin/bash
-# VM Test Runner for smart-auto-move extension
-# Uses QEMU guest agent to run commands in the debian-testing VM
+# incus VM test runner for smart-auto-move extension
+# supports multiple GNOME versions (49, 50, 51) via fedora cloud VMs
 
-set -e
+set -euo pipefail
 
-VM_NAME="${VM_NAME:-debian-testing}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+WC_DIR="$(cd "$REPO_DIR/../window-control" 2>/dev/null && pwd || true)"
+
 EXTENSION_UUID="smart-auto-move@khimaros.com"
 WC_EXTENSION_UUID="window-control@khimaros.com"
-VM_EXT_PATH="/srv/smart-auto-move/build/smart-auto-move@khimaros.com.shell-extension.zip"
-VM_WC_EXT_PATH="/srv/window-control/build/window-control@khimaros.com.shell-extension.zip"
+VM_EXT_PATH="/srv/smart-auto-move/build/${EXTENSION_UUID}.shell-extension.zip"
+VM_WC_EXT_PATH="/srv/window-control/build/${WC_EXTENSION_UUID}.shell-extension.zip"
 VM_WINDOWBOT="/srv/window-control/windowbot.py"
 VM_TESTS_PATH="/srv/smart-auto-move/tests"
-GSETTINGS_SCHEMA="org.gnome.shell.extensions.smart-auto-move"
 
-# Timestamped logging
-ts_log() {
-    echo "[$(date '+%H:%M:%S.%3N')] $*"
+VM_USER="${VM_USER:-tester}"
+VM_UID="${VM_UID:-1000}"
+VM_GID="${VM_GID:-1000}"
+VM_CPUS="${VM_CPUS:-4}"
+VM_MEMORY="${VM_MEMORY:-4GiB}"
+VM_DISK_SIZE="${VM_DISK_SIZE:-20GiB}"
+
+GNOME_VERSION="${GNOME_VERSION:-50}"
+GNOME_VERSION_EXPLICIT=0
+VM_NAME="${VM_NAME:-}"
+
+# parse optional leading --gnome <ver> flag
+if [ "${1:-}" = "--gnome" ] && [ -n "${2:-}" ]; then
+    GNOME_VERSION="$2"
+    GNOME_VERSION_EXPLICIT=1
+    shift 2
+fi
+
+resolve_vm_name() {
+    local ver="${1:-$GNOME_VERSION}"
+    if [ -n "$VM_NAME" ]; then
+        echo "$VM_NAME"
+    else
+        echo "sam-gnome-${ver}"
+    fi
 }
 
-# Run a command in the VM and return its output
-# Usage: vm_exec <cmd> [args...]
-vm_exec() {
-    local cmd="$1"
-    shift
-    local args_json=""
+image_for_gnome() {
+    case "$1" in
+        49) echo "images:fedora/43" ;;
+        50) echo "images:fedora/44" ;;
+        51) echo "images:fedora/45" ;;
+        *)
+            echo "error: unsupported GNOME version '$1' (supported: 49, 50, 51)" >&2
+            return 1
+            ;;
+    esac
+}
 
-    # Build args array
-    if [ $# -gt 0 ]; then
-        args_json='"arg":['
-        local first=true
-        for arg in "$@"; do
-            if [ "$first" = true ]; then
-                first=false
-            else
-                args_json+=','
-            fi
-            args_json+="\"$arg\""
-        done
-        args_json+='],'
-    fi
+vm_exists() {
+    incus info "$1" >/dev/null 2>&1
+}
 
-    # Execute command
-    local result
-    result=$(virsh qemu-agent-command "$VM_NAME" \
-        "{\"execute\":\"guest-exec\",\"arguments\":{\"path\":\"$cmd\",${args_json}\"capture-output\":true}}" 2>&1)
+vm_state() {
+    incus list "^${1}$" --format csv -c s 2>/dev/null || true
+}
 
-    local pid
-    pid=$(echo "$result" | jq -r '.return.pid')
-
-    if [ -z "$pid" ] || [ "$pid" = "null" ]; then
-        echo "ERROR: Failed to execute command: $result" >&2
+check_vm() {
+    local name
+    name="$(resolve_vm_name)"
+    local state
+    state="$(vm_state "$name")"
+    if [ "$state" != "RUNNING" ]; then
+        echo "error: VM '$name' is not running (state: ${state:-missing})" >&2
         return 1
     fi
+    echo "VM '$name' is running"
+}
 
-    # Wait for completion and get output (with timeout)
-    local timeout="${VM_EXEC_TIMEOUT:-30}"
+vm_exec_root() {
+    local name
+    name="$(resolve_vm_name)"
+    incus exec "$name" -- "$@"
+}
+
+vm_shell() {
+    vm_exec_root /bin/bash -c "$1"
+}
+
+vm_user_shell() {
+    local name
+    name="$(resolve_vm_name)"
+    incus exec "$name" \
+        --user "$VM_UID" --group "$VM_GID" \
+        --env "HOME=/home/$VM_USER" \
+        --env "USER=$VM_USER" \
+        --env "XDG_RUNTIME_DIR=/run/user/$VM_UID" \
+        --env "WAYLAND_DISPLAY=wayland-0" \
+        --env "DISPLAY=:0" \
+        --env "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$VM_UID/bus" \
+        -- /bin/bash -c "$1"
+}
+
+wait_for_agent() {
+    local name="$1"
+    local timeout="${2:-60}"
     local elapsed=0
-
-    while [ $elapsed -lt $timeout ]; do
-        local status
-        status=$(virsh qemu-agent-command "$VM_NAME" \
-            "{\"execute\":\"guest-exec-status\",\"arguments\":{\"pid\":$pid}}" 2>&1)
-
-        local exited
-        exited=$(echo "$status" | jq -r '.return.exited')
-
-        if [ "$exited" = "true" ]; then
-            local exitcode
-            exitcode=$(echo "$status" | jq -r '.return.exitcode')
-
-            # Decode and print stdout
-            local out_data
-            out_data=$(echo "$status" | jq -r '.return."out-data" // empty')
-            if [ -n "$out_data" ]; then
-                echo "$out_data" | base64 -d
-            fi
-
-            # Decode and print stderr
-            local err_data
-            err_data=$(echo "$status" | jq -r '.return."err-data" // empty')
-            if [ -n "$err_data" ]; then
-                echo "$err_data" | base64 -d >&2
-            fi
-
-            return "$exitcode"
+    while [ "$elapsed" -lt "$timeout" ]; do
+        if incus exec "$name" -- true >/dev/null 2>&1; then
+            return 0
         fi
-
         sleep 1
         elapsed=$((elapsed + 1))
     done
-
-    echo "ERROR: Command timed out after ${timeout}s" >&2
+    echo "error: incus agent in '$name' did not respond within ${timeout}s" >&2
     return 1
 }
 
-# Run a shell command in the VM (uses /bin/sh -c)
-vm_shell() {
-    vm_exec /bin/sh -c "$1"
-}
-
-# Run a command as the logged-in user (assumes user 'debian' or set VM_USER)
-vm_user_shell() {
-    local user="${VM_USER:-debian}"
-    local uid="${VM_UID:-1000}"
-    local script_name="cmd_$$_$(date +%s%N).sh"
-    local host_dir="$(dirname "$0")/../tmp"
-    local host_script="$host_dir/$script_name"
-    local vm_script="/srv/smart-auto-move/tmp/$script_name"
-
-    # Ensure tmp directory exists
-    mkdir -p "$host_dir"
-
-    # Write script to shared virtiofs mount
-    cat > "$host_script" <<EOF
-#!/bin/sh
-export XDG_RUNTIME_DIR=/run/user/$uid
-export WAYLAND_DISPLAY=wayland-0
-export DISPLAY=:0
-export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
-export XAUTHORITY=\$(ls /run/user/$uid/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
-$1
-EOF
-    chmod +x "$host_script"
-
-    # Execute as user in VM, then clean up
-    vm_shell "runuser -u $user -- $vm_script"
-    local rc=$?
-    rm -f "$host_script"
-    return $rc
-}
-
-# Check VM is running
-check_vm() {
-    local state
-    state=$(virsh domstate "$VM_NAME" 2>/dev/null)
-    if [ "$state" != "running" ]; then
-        echo "ERROR: VM '$VM_NAME' is not running (state: $state)" >&2
-        return 1
-    fi
-    echo "VM '$VM_NAME' is running"
-}
-
-# Build extension on host
-build_extension() {
-    echo "Building extension..."
-    make -C "$(dirname "$0")/.." clean build
-}
-
-# Uninstall extension in VM
-uninstall_extension() {
-    echo "Uninstalling smart-auto-move extension in VM..."
-    vm_user_shell "gnome-extensions disable $EXTENSION_UUID 2>/dev/null || true"
-    vm_user_shell "gnome-extensions uninstall $EXTENSION_UUID 2>/dev/null || true"
-    echo "Extension uninstalled"
-}
-
-# Install/reload extension in VM
-install_extension() {
-    echo "Installing smart-auto-move extension in VM..."
-
-    # Block auto-updates from overwriting our test extensions
-    block_extension_updates
-
-    # Disable first (ignore errors if not enabled)
-    vm_user_shell "gnome-extensions disable $EXTENSION_UUID 2>/dev/null || true"
-
-    # Install from shared folder
-    vm_user_shell "gnome-extensions install --force $VM_EXT_PATH"
-
-    # enable may fail if gnome-shell hasn't discovered the extension yet
-    # (e.g. fresh install before reboot); this is non-fatal since conftest
-    # and the reboot cycle will handle enabling
-    if vm_user_shell "gnome-extensions enable $EXTENSION_UUID" 2>/dev/null; then
-        echo "Extension installed and enabled"
-    else
-        echo "Extension installed (enable deferred until after reboot)"
-    fi
-}
-
-# Overwrite installed extension files from source mount to ensure
-# the on-disk code matches the host source after reboot
-refresh_extension() {
-    local dest="~/.local/share/gnome-shell/extensions/$EXTENSION_UUID"
-    echo "Refreshing extension files from source..."
-    vm_user_shell "cp -a /srv/smart-auto-move/extension.js /srv/smart-auto-move/common.js /srv/smart-auto-move/prefs.js /srv/smart-auto-move/migrations.js /srv/smart-auto-move/metadata.json $dest/"
-    vm_user_shell "cp -a /srv/smart-auto-move/lib/* $dest/lib/"
-    vm_user_shell "cp -a /srv/smart-auto-move/ui/* $dest/ui/"
-    vm_user_shell "cp -a /srv/smart-auto-move/schemas/* $dest/schemas/"
-    echo "Extension files refreshed"
-}
-
-# Install window-control extension (provides D-Bus interface for tests)
-install_window_control() {
-    echo "Installing window-control extension in VM..."
-
-    # Build window-control extension on host first
-    if [ -d "$(dirname "$0")/../../window-control" ]; then
-        echo "Building window-control extension..."
-        make -C "$(dirname "$0")/../../window-control" clean build 2>/dev/null || true
-    fi
-
-    # Disable first (ignore errors if not enabled)
-    vm_user_shell "gnome-extensions disable $WC_EXTENSION_UUID 2>/dev/null || true"
-
-    # Install from shared folder
-    vm_user_shell "gnome-extensions install --force $VM_WC_EXT_PATH"
-
-    # Enable
-    vm_user_shell "gnome-extensions enable $WC_EXTENSION_UUID"
-
-    echo "window-control extension installed and enabled"
-}
-
-# Block extensions.gnome.org to prevent auto-updates overwriting test extensions
-block_extension_updates() {
-    if vm_shell "grep -q extensions.gnome.org /etc/hosts" 2>/dev/null; then
-        echo "extension auto-updates already disabled (extensions.gnome.org blocked)"
-        return 0
-    fi
-    echo "Disabling extension auto-updates (blocking extensions.gnome.org)..."
-    vm_shell "echo '127.0.0.1 extensions.gnome.org' >> /etc/hosts"
-}
-
-# Restore networking to extensions.gnome.org (re-enable auto-updates)
-unblock_extension_updates() {
-    if ! vm_shell "grep -q extensions.gnome.org /etc/hosts" 2>/dev/null; then
-        echo "extension auto-updates already enabled (extensions.gnome.org not blocked)"
-        return 0
-    fi
-    echo "Enabling extension auto-updates (unblocking extensions.gnome.org)..."
-    vm_shell "sed -i '/extensions.gnome.org/d' /etc/hosts"
-}
-
-# Wait for guest agent and GNOME session to be ready
-wait_for_vm() {
-    echo "Waiting for VM to come up..."
-    sleep 10
-
-    local timeout=120
+wait_for_gnome() {
+    local name="$1"
+    local timeout="${2:-60}"
     local elapsed=0
-    while [ $elapsed -lt $timeout ]; do
-        # Check if guest agent responds
-        if virsh qemu-agent-command "$VM_NAME" '{"execute":"guest-ping"}' >/dev/null 2>&1; then
-            echo "VM is up, waiting for GNOME session..."
-            sleep 5
-            # Wait for GNOME shell to start
-            if vm_shell "pgrep gnome-shell" >/dev/null 2>&1; then
-                echo "GNOME session is ready"
+    while [ "$elapsed" -lt "$timeout" ]; do
+        if incus exec "$name" -- pgrep -u "$VM_USER" -x gnome-shell >/dev/null 2>&1; then
+            if incus exec "$name" -- test -S "/run/user/$VM_UID/bus" -a -S "/run/user/$VM_UID/wayland-0" 2>/dev/null; then
+                sleep 2
                 return 0
             fi
         fi
-        sleep 5
-        elapsed=$((elapsed + 5))
-        echo "  waiting... ($elapsed/${timeout}s)"
+        sleep 1
+        elapsed=$((elapsed + 1))
     done
-
-    echo "WARNING: VM didn't come up within ${timeout}s"
+    echo "error: GNOME session in '$name' not ready within ${timeout}s" >&2
     return 1
 }
 
-# Reboot VM and wait for it to come back
-reboot_vm() {
-    echo "Rebooting VM..."
-    virsh reboot "$VM_NAME"
-    wait_for_vm
-}
-
-# Start VM if not already running and wait for GNOME session
 ensure_vm() {
-    local state
-    state=$(virsh domstate "$VM_NAME" 2>/dev/null)
-    if [ "$state" = "running" ]; then
-        return 0
+    local name
+    name="$(resolve_vm_name)"
+    if ! vm_exists "$name"; then
+        echo "error: VM '$name' does not exist; run '$0 --gnome $GNOME_VERSION provision' first" >&2
+        return 1
     fi
-    echo "Starting VM '$VM_NAME' (state: $state)..."
-    virsh start "$VM_NAME"
-    wait_for_vm
+    local state
+    state="$(vm_state "$name")"
+    if [ "$state" != "RUNNING" ]; then
+        echo "starting VM '$name'..."
+        incus start "$name"
+        wait_for_agent "$name"
+        wait_for_gnome "$name"
+    fi
 }
 
-# Shut down the VM gracefully and wait for it to power off
 stop_vm() {
+    local name
+    name="$(resolve_vm_name)"
     local state
-    state=$(virsh domstate "$VM_NAME" 2>/dev/null)
-    if [ "$state" != "running" ]; then
-        echo "VM '$VM_NAME' is not running (state: $state)"
+    state="$(vm_state "$name")"
+    if [ "$state" != "RUNNING" ]; then
+        echo "VM '$name' is not running (state: ${state:-missing})"
         return 0
     fi
-
-    echo "Shutting down VM '$VM_NAME'..."
-    virsh shutdown "$VM_NAME"
-
-    local timeout=60
-    local elapsed=0
-    while [ $elapsed -lt $timeout ]; do
-        state=$(virsh domstate "$VM_NAME" 2>/dev/null)
-        if [ "$state" = "shut off" ]; then
-            echo "VM is shut off"
-            return 0
-        fi
-        sleep 2
-        elapsed=$((elapsed + 2))
-        echo "  waiting... ($elapsed/${timeout}s)"
-    done
-
-    echo "WARNING: VM didn't shut down within ${timeout}s; forcing off"
-    virsh destroy "$VM_NAME"
+    echo "stopping VM '$name'..."
+    incus stop "$name" --timeout 30 || incus stop "$name" --force
 }
 
-# Logout GNOME session and wait for auto-login (faster than reboot)
+reboot_vm() {
+    local name
+    name="$(resolve_vm_name)"
+    echo "rebooting VM '$name'..."
+    incus restart "$name" --timeout 30 || incus restart "$name" --force
+    wait_for_agent "$name"
+    wait_for_gnome "$name"
+    echo "GNOME session ready in '$name'"
+}
+
 logout_session() {
-    echo "Logging out GNOME session..."
-    vm_user_shell "gnome-session-quit --no-prompt --logout" 2>/dev/null || true
-
-    echo "Waiting for auto-login..."
-    sleep 5
-
-    local timeout=60
-    local elapsed=0
-    while [ $elapsed -lt $timeout ]; do
-        # Wait for GNOME shell to start
-        if vm_shell "pgrep gnome-shell" >/dev/null 2>&1; then
-            echo "GNOME session is ready"
-            return 0
-        fi
-        sleep 2
-        elapsed=$((elapsed + 2))
-        echo "  waiting... ($elapsed/${timeout}s)"
-    done
-
-    echo "WARNING: GNOME session didn't start within ${timeout}s"
-    return 1
+    local name
+    name="$(resolve_vm_name)"
+    echo "restarting GDM session in '$name'..."
+    incus exec "$name" -- systemctl restart gdm
+    wait_for_gnome "$name"
+    echo "GNOME session ready in '$name'"
 }
 
-# Run windowbot test
-run_test() {
-    local config="${1:-slowtitle.conf}"
-    local config_path="/srv/window-control/testdata/$config"
-    local timeout="${2:-30}"
-
-    echo "Running windowbot test: $config (timeout: ${timeout}s)"
-    echo "---"
-
-    # Inline the windowbot runner
-    vm_shell "runuser -u debian -- /bin/sh -c 'export XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; timeout ${timeout} /usr/bin/python3 ${VM_WINDOWBOT} -v ${config_path} 2>&1 || true'"
-
-    echo "---"
-    echo "Test complete"
+build_extension() {
+    echo "building smart-auto-move extension..."
+    make -C "$REPO_DIR" clean build
 }
 
-# Show extension logs
-show_logs() {
-    local since="${1:-5 minutes ago}"
-    echo "Recent extension logs (since: $since):"
-    vm_shell "runuser -u debian -- journalctl --user --since '$since' 2>/dev/null | grep gnome-shell"
+install_window_control() {
+    echo "installing window-control extension..."
+    if [ -n "$WC_DIR" ] && [ -d "$WC_DIR" ]; then
+        make -C "$WC_DIR" clean build >/dev/null 2>&1 || true
+    fi
+    vm_user_shell "gnome-extensions disable $WC_EXTENSION_UUID 2>/dev/null || true"
+    vm_user_shell "gnome-extensions install --force $VM_WC_EXT_PATH"
+    vm_user_shell "gnome-extensions enable $WC_EXTENSION_UUID 2>/dev/null || true"
 }
 
-# Install required packages in VM
-bootstrap_vm() {
-    echo "Bootstrapping VM for testing..."
-    vm_shell "apt-get update && apt-get install -y python3-pytest python3-gi gir1.2-gtk-4.0"
-    vm_shell "python3 -m pytest --version"
-    vm_shell "ls -la /srv/smart-auto-move /srv/window-control 2>&1 | head -5 || echo 'Shared folders not mounted!'"
-
-    # prevent GNOME Software from overwriting locally-installed extensions
-    # with published versions from extensions.gnome.org during session startup
-    vm_user_shell "gsettings set org.gnome.software download-updates false"
-    vm_user_shell "gsettings set org.gnome.software allow-updates false"
-    vm_user_shell "systemctl --user mask gnome-software.service gnome-software-service.service"
-    echo "GNOME Software auto-updates disabled and service masked"
+install_extension() {
+    echo "installing smart-auto-move extension..."
+    vm_user_shell "gnome-extensions disable $EXTENSION_UUID 2>/dev/null || true"
+    vm_user_shell "gnome-extensions install --force $VM_EXT_PATH"
+    vm_user_shell "gnome-extensions enable $EXTENSION_UUID 2>/dev/null || true"
 }
 
-# Uninstall both extensions
-uninstall_all() {
-    uninstall_extension
-    echo ""
-    echo "Extension uninstalled. Reboot VM then reinstall:"
-    echo "  $0 reboot && $0 install"
-}
-
-# Install both extensions
 install_all() {
     build_extension
     install_extension
     install_window_control
-    echo ""
-    echo "Both extensions installed. Reboot VM for changes to take effect:"
-    echo "  $0 reboot"
 }
 
-# Clear extension saved windows state
-clear_state() {
-    echo "Clearing extension state..."
-    vm_user_shell "dconf reset /org/gnome/shell/extensions/smart-auto-move/saved-windows"
-    echo "State cleared"
+uninstall_extension() {
+    echo "uninstalling smart-auto-move extension..."
+    vm_user_shell "gnome-extensions disable $EXTENSION_UUID 2>/dev/null || true"
+    vm_user_shell "gnome-extensions uninstall $EXTENSION_UUID 2>/dev/null || true"
 }
 
-# D-Bus Window Control helpers
-wc_list() {
-    vm_user_shell "gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell/Extensions/WindowControl --method org.gnome.Shell.Extensions.WindowControl.List"
+refresh_extension() {
+    local dest="/home/$VM_USER/.local/share/gnome-shell/extensions/$EXTENSION_UUID"
+    echo "refreshing installed extension files from /srv/smart-auto-move..."
+    vm_user_shell "mkdir -p '$dest/lib' '$dest/ui' '$dest/schemas'"
+    vm_user_shell "cp -a /srv/smart-auto-move/extension.js /srv/smart-auto-move/common.js /srv/smart-auto-move/prefs.js /srv/smart-auto-move/migrations.js /srv/smart-auto-move/metadata.json '$dest/'"
+    vm_user_shell "cp -a /srv/smart-auto-move/lib/* '$dest/lib/'"
+    vm_user_shell "cp -a /srv/smart-auto-move/ui/* '$dest/ui/'"
+    vm_user_shell "cp -a /srv/smart-auto-move/schemas/* '$dest/schemas/'"
 }
 
-wc_all_details() {
-    vm_user_shell "/srv/window-control/wcc dump"
+provision_one() {
+    local ver="$1"
+    local name="sam-gnome-${ver}"
+    local img
+    img="$(image_for_gnome "$ver")"
+
+    if [ -z "$WC_DIR" ] || [ ! -d "$WC_DIR" ]; then
+        echo "error: sibling window-control repo not found at $REPO_DIR/../window-control" >&2
+        return 1
+    fi
+
+    if ! vm_exists "$name"; then
+        echo "initializing VM '$name' from $img..."
+        incus init "$img" "$name" --vm \
+            -c "limits.cpu=$VM_CPUS" \
+            -c "limits.memory=$VM_MEMORY" \
+            -d "root,size=$VM_DISK_SIZE" \
+            -c security.secureboot=false
+    fi
+
+    if ! incus config device show "$name" | grep -q "^sam-repo:"; then
+        incus config device add "$name" sam-repo disk source="$REPO_DIR" path=/srv/smart-auto-move readonly=true
+    fi
+    if ! incus config device show "$name" | grep -q "^wc-repo:"; then
+        incus config device add "$name" wc-repo disk source="$WC_DIR" path=/srv/window-control readonly=true
+    fi
+
+    incus config set "$name" raw.qemu.conf='[device "qemu_gpu"]
+max_outputs = "3"'
+
+    if [ "$(vm_state "$name")" != "RUNNING" ]; then
+        incus start "$name"
+    fi
+    wait_for_agent "$name" 90
+
+    echo "provisioning GNOME $ver environment in '$name'..."
+    incus exec "$name" -- /bin/bash -euxc "
+dnf install -y --setopt=install_weak_deps=False \
+  gnome-shell gnome-session gnome-settings-daemon gdm mutter \
+  gnome-calculator nautilus dconf glib2 mesa-dri-drivers \
+  xorg-x11-server-Xwayland gtk4 libadwaita \
+  python3-pytest python3-gobject \
+  abattis-cantarell-fonts default-fonts-core-sans \
+  adwaita-icon-theme gsettings-desktop-schemas \
+  dbus-daemon systemd-udev procps-ng
+
+if ! id $VM_USER >/dev/null 2>&1; then
+  useradd -m -u $VM_UID -s /bin/bash $VM_USER
+  passwd -d $VM_USER
+fi
+
+mkdir -p /etc/gdm
+cat > /etc/gdm/custom.conf <<EOF
+[daemon]
+AutomaticLoginEnable=True
+AutomaticLogin=$VM_USER
+EOF
+
+mkdir -p /home/$VM_USER/.config /etc/dconf/profile /etc/dconf/db/local.d
+echo 'yes' > /home/$VM_USER/.config/gnome-initial-setup-done
+chown -R $VM_USER:$VM_USER /home/$VM_USER/.config
+
+cat > /etc/dconf/profile/user <<EOF
+user-db:user
+system-db:local
+EOF
+
+cat > /etc/dconf/db/local.d/00-test-defaults <<EOF
+[org/gnome/desktop/session]
+idle-delay=uint32 0
+
+[org/gnome/desktop/screensaver]
+lock-enabled=false
+idle-activation-enabled=false
+
+[org/gnome/mutter]
+dynamic-workspaces=false
+
+[org/gnome/desktop/wm/preferences]
+num-workspaces=4
+
+[org/gnome/shell]
+welcome-dialog-last-shown-version='99.0'
+disable-extension-version-validation=true
+EOF
+dconf update
+
+cat > /etc/systemd/system/virtual-monitors.service <<'EOF'
+[Unit]
+Description=Enable virtual DRM outputs before GDM
+Before=display-manager.service gdm.service
+After=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for f in /sys/class/drm/card*-Virtual-*/status; do [ -e \"\$f\" ] && echo on > \"\$f\"; done'
+
+[Install]
+WantedBy=graphical.target
+EOF
+systemctl enable virtual-monitors.service
+
+grep -q extensions.gnome.org /etc/hosts || echo '127.0.0.1 extensions.gnome.org' >> /etc/hosts
+
+systemctl set-default graphical.target
+systemctl enable gdm.service
+dnf clean all
+"
+
+    echo "starting graphical session in '$name'..."
+    incus restart "$name" --timeout 30 || incus restart "$name" --force
+    wait_for_agent "$name"
+    wait_for_gnome "$name"
+
+    GNOME_VERSION="$ver" VM_NAME="$name" install_all
+    GNOME_VERSION="$ver" VM_NAME="$name" logout_session
+    GNOME_VERSION="$ver" VM_NAME="$name" vm_user_shell "gnome-extensions enable $WC_EXTENSION_UUID || true"
+    GNOME_VERSION="$ver" VM_NAME="$name" vm_user_shell "gnome-extensions enable $EXTENSION_UUID || true"
+    sleep 2
+    GNOME_VERSION="$ver" VM_NAME="$name" run_preflight
 }
 
-# Run a fast environment preflight check in the VM
 run_preflight() {
-    echo "Running environment preflight in VM..."
-    echo "---"
+    echo "running environment preflight in '$(resolve_vm_name)'..."
     vm_user_shell "cd $VM_TESTS_PATH && python3 -c 'import sys; from vmtest import run_preflight; sys.exit(run_preflight())'"
 }
 
-# Run pytest test suite in VM
 run_pytest() {
     local test_filter="${1:-}"
     local pytest_args="-v -s --tb=short -p no:cacheprovider"
-
     local test_target="."
+
     if [ -n "$test_filter" ]; then
         if [[ "$test_filter" == *.py* ]]; then
-            # file path or file::class::method — use as the sole target
             test_target="$test_filter"
         else
             pytest_args="$pytest_args -k $test_filter"
         fi
     fi
 
-    # Ensure test files are readable
-    chmod -R a+rX "$(dirname "$0")/../tests" 2>/dev/null || true
-
-    echo "Running pytest tests in VM..."
-    echo "Test path: $VM_TESTS_PATH"
-    echo "Filter: ${test_filter:-none}"
-    echo "---"
-
-    # Use longer timeout (10 minutes) for full test suite
-    VM_EXEC_TIMEOUT=600 vm_user_shell "cd $VM_TESTS_PATH && python3 -m pytest $pytest_args $test_target 2>&1" || {
-        echo "---"
-        echo "Some tests failed. Check output above."
-        return 1
-    }
-
-    echo "---"
-    echo "All tests passed!"
+    chmod -R a+rX "$REPO_DIR/tests" 2>/dev/null || true
+    echo "running pytest in '$(resolve_vm_name)' (filter: ${test_filter:-all})..."
+    vm_user_shell "cd $VM_TESTS_PATH && python3 -m pytest $pytest_args $test_target"
 }
 
-# Main
+run_pytest_all() {
+    local test_filter="${1:-}"
+    local versions=(49 50 51)
+    local ran=0
+    for ver in "${versions[@]}"; do
+        local name="sam-gnome-${ver}"
+        if ! vm_exists "$name"; then
+            echo "skipping GNOME $ver (VM '$name' not provisioned)"
+            continue
+        fi
+        ran=$((ran + 1))
+        echo "=== testing GNOME $ver ($name) ==="
+        GNOME_VERSION="$ver" VM_NAME="$name" ensure_vm
+        GNOME_VERSION="$ver" VM_NAME="$name" install_all
+        GNOME_VERSION="$ver" VM_NAME="$name" logout_session
+        GNOME_VERSION="$ver" VM_NAME="$name" run_pytest "$test_filter"
+        GNOME_VERSION="$ver" VM_NAME="$name" stop_vm
+    done
+    if [ "$ran" -eq 0 ]; then
+        echo "error: no sam-gnome-* VMs provisioned" >&2
+        return 1
+    fi
+}
+
+show_logs() {
+    local since="${1:-5 minutes ago}"
+    vm_user_shell "journalctl --user -b --no-pager --since '$since' | grep -iE 'gnome-shell|gjs' || true"
+}
+
+attach_vm() {
+    local target=""
+    if [ -n "$VM_NAME" ] || [ "$GNOME_VERSION_EXPLICIT" -eq 1 ]; then
+        target="$(resolve_vm_name)"
+        local state
+        state="$(vm_state "$target")"
+        if [ "$state" != "RUNNING" ]; then
+            echo "no running VM to attach to ('$target' is ${state:-missing})" >&2
+            return 1
+        fi
+    else
+        # auto-detect a currently running sam-gnome-* VM
+        target="$(incus list "^sam-gnome-" status=running --format csv -c n 2>/dev/null | head -n 1 || true)"
+        if [ -z "$target" ]; then
+            echo "no running sam-gnome-* VM to attach to" >&2
+            return 1
+        fi
+    fi
+    echo "attaching to running VM '$target'..."
+    incus console "$target" --type=vga
+}
+
+list_vms() {
+    incus list "^sam-gnome-" -c ns4t --format table
+}
+
 case "${1:-help}" in
+    list)
+        list_vms
+        ;;
+    provision)
+        target="${2:-$GNOME_VERSION}"
+        if [ "$target" = "all" ]; then
+            for v in 49 50 51; do
+                provision_one "$v"
+                GNOME_VERSION="$v" VM_NAME="sam-gnome-${v}" stop_vm
+            done
+        else
+            provision_one "$target"
+        fi
+        ;;
+    destroy)
+        name="$(resolve_vm_name)"
+        incus delete "$name" --force
+        ;;
     check)
         check_vm
         ;;
-    build)
-        build_extension
+    start)
+        ensure_vm
         ;;
-    uninstall)
-        check_vm
-        uninstall_all
-        ;;
-    refresh)
-        check_vm
-        refresh_extension
-        ;;
-    install)
-        check_vm
-        install_all
-        ;;
-    install-wc)
-        check_vm
-        install_window_control
-        ;;
-    install-all)
-        check_vm
-        install_all
-        ;;
-    disable-updates)
-        check_vm
-        block_extension_updates
-        ;;
-    enable-updates)
-        check_vm
-        unblock_extension_updates
+    stop)
+        stop_vm
         ;;
     reboot)
         reboot_vm
@@ -488,125 +459,95 @@ case "${1:-help}" in
         check_vm
         logout_session
         ;;
-    start)
-        ensure_vm
+    build)
+        build_extension
         ;;
-    stop)
-        stop_vm
+    install|install-all)
+        ensure_vm
+        install_all
+        ;;
+    install-wc)
+        ensure_vm
+        install_window_control
+        ;;
+    uninstall)
+        ensure_vm
+        uninstall_extension
+        ;;
+    refresh)
+        ensure_vm
+        refresh_extension
         ;;
     preflight)
         ensure_vm
         run_preflight
         ;;
-    test)
-        ensure_vm
-        run_test "${2:-slowtitle.conf}"
-        ;;
-    logs)
-        check_vm
-        if [ -n "${2:-}" ]; then
-            show_logs "$2"
-        else
-            show_logs
-        fi
-        ;;
-    full)
-        # Full test cycle with logout
-        ensure_vm
-        install_all
-        logout_session
-        sleep 5  # Give extension time to initialize after login
-        if [ -n "$2" ]; then
-            run_pytest "$2"
-        else
-            run_test "${2:-slowtitle.conf}"
-        fi
-        show_logs
-        ;;
-    shell)
-        # Interactive shell command
-        shift
-        check_vm
-        vm_shell "$*"
-        ;;
-    user-shell)
-        # Run command as logged-in user with GNOME session environment
-        shift
-        check_vm
-        vm_user_shell "$*"
-        ;;
     pytest)
-        # Run pytest tests
         ensure_vm
         run_pytest "${2:-}"
         ;;
-    clear-state)
+    pytest-all)
+        run_pytest_all "${2:-}"
+        ;;
+    full)
+        ensure_vm
+        install_all
+        logout_session
+        run_pytest "${2:-}"
+        ;;
+    logs)
         check_vm
-        clear_state
+        show_logs "${2:-5 minutes ago}"
+        ;;
+    shell)
+        shift
+        ensure_vm
+        vm_shell "$*"
+        ;;
+    user-shell)
+        shift
+        ensure_vm
+        vm_user_shell "$*"
+        ;;
+    clear-state)
+        ensure_vm
+        vm_user_shell "dconf reset /org/gnome/shell/extensions/smart-auto-move/saved-windows"
         ;;
     wc-list)
-        check_vm
-        wc_list
+        ensure_vm
+        vm_user_shell "gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell/Extensions/WindowControl --method org.gnome.Shell.Extensions.WindowControl.List"
         ;;
     wc-details)
-        check_vm
-        wc_all_details
+        ensure_vm
+        vm_user_shell "/srv/window-control/wcc dump"
         ;;
     list-monitors)
-        check_vm
-        vm_user_shell "gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell/Extensions/WindowControl --method org.gnome.Shell.Extensions.WindowControl.GetAllMonitorDetails"
+        ensure_vm
+        vm_user_shell "gdctl show"
         ;;
-    enable-monitor)
-        check_vm
-        vm_user_shell "gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell/Extensions/WindowControl --method org.gnome.Shell.Extensions.WindowControl.SetMonitorEnabled 1 true"
-        ;;
-    disable-monitor)
-        check_vm
-        vm_user_shell "gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell/Extensions/WindowControl --method org.gnome.Shell.Extensions.WindowControl.SetMonitorEnabled 1 false"
-        ;;
-    bootstrap)
-        check_vm
-        bootstrap_vm
+    attach|watch)
+        attach_vm
         ;;
     *)
-        echo "Usage: $0 <command> [args]"
+        echo "usage: $0 [--gnome 49|50|51] <command> [args]"
         echo ""
-        echo "Commands:"
-        echo "  check         - Check if VM is running"
-        echo "  start         - Start VM if needed and wait for GNOME session"
-        echo "  stop          - Shut down the VM gracefully"
-        echo "  preflight     - Fast environment health check (run before a suite)"
-        echo "  bootstrap     - Install required packages in VM (run once)"
-        echo "  build         - Build extension on host"
-        echo "  install       - Build and install smart-auto-move in VM"
-        echo "  install-wc    - Install window-control extension (D-Bus API for tests)"
-        echo "  install-all   - Install both extensions"
-        echo "  disable-updates - Block extension auto-updates (extensions.gnome.org)"
-        echo "  enable-updates  - Allow extension auto-updates (extensions.gnome.org)"
-        echo "  reboot        - Reboot VM and wait for GNOME session"
-        echo "  logout        - Logout GNOME session and wait for auto-login (faster)"
-        echo "  test [conf]   - Run windowbot test (default: slowtitle.conf)"
-        echo "  logs [since]  - Show extension logs (default: '5 minutes ago')"
-        echo "  full          - Full test cycle: build, install, logout, test, logs"
-        echo "  shell <cmd>   - Run a shell command in VM (as root)"
-        echo "  user-shell <cmd> - Run a shell command as user with GNOME session env"
+        echo "vm lifecycle:"
+        echo "  list                   - list provisioned sam-gnome-* VMs"
+        echo "  provision [49|50|51|all] - create and provision Incus VM(s)"
+        echo "  start | stop | reboot  - manage VM power state"
+        echo "  logout                 - restart GDM session (fast extension reload)"
+        echo "  attach | watch         - attach graphical console to an already-running VM"
+        echo "  destroy                - delete VM"
         echo ""
-        echo "Test Commands:"
-        echo "  pytest [filter]   - Run pytest test suite in VM"
-        echo "  clear-state       - Clear extension saved windows state"
-        echo ""
-        echo "Debug Commands:"
-        echo "  wc-list         - List windows via D-Bus"
-        echo "  wc-details      - Show details for all windows"
-        echo "  list-monitors   - List monitors via D-Bus"
-        echo "  enable-monitor  - Enable secondary monitor via D-Bus"
-        echo "  disable-monitor - Disable secondary monitor via D-Bus"
-        echo ""
-        echo "Examples:"
-        echo "  $0 full"
-        echo "  $0 pytest                    # Run all tests"
-        echo "  $0 pytest test_story_5_monitors.py"
-        echo "  $0 test simple.conf"
-        echo "  $0 shell 'gnome-extensions list'"
+        echo "extension and testing:"
+        echo "  build | install | uninstall | refresh"
+        echo "  preflight              - fast environment health check"
+        echo "  pytest [filter]        - run pytest suite in VM"
+        echo "  pytest-all [filter]    - run pytest across all provisioned GNOME VMs"
+        echo "  full [filter]          - build, install, reload GDM, run pytest"
+        echo "  logs [since]           - show GNOME Shell user journal"
+        echo "  shell <cmd>            - run command as root in VM"
+        echo "  user-shell <cmd>       - run command as GNOME session user in VM"
+        echo "  clear-state | wc-list | wc-details | list-monitors"
         ;;
 esac

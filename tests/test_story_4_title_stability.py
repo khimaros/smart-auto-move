@@ -14,23 +14,12 @@ Config timeline (title_change.conf):
 - 26s: Change Beta title to Alpha
 """
 
-import time
 from vmtest import (
-    wait_for_settle, place_and_settle, poll_until,
+    wait_for_settle, place_and_settle, poll_until, terminate_process,
 )
 
 TITLE_ALPHA = "AAAA Document Editor Alpha"
 TITLE_BETA = "ZZZZ Image Viewer Beta"
-
-
-def terminate_process(proc, timeout=5):
-    """Safely terminate a process."""
-    proc.terminate()
-    try:
-        proc.wait(timeout=timeout)
-    except Exception:
-        proc.kill()
-    time.sleep(1.0)
 
 
 class TestStory4:

@@ -53,20 +53,10 @@ def find_windowbot_windows(client, expected_count=2, timeout=10.0):
     return result
 
 
-def test_extension_reinit_no_swap():
+def test_extension_reinit_no_swap(wc_client, ext_state):
     log("=== Story 10: TRACKING windows should not swap on extension re-init ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # setup: single monitor
-    log(">>> setup: clean state, single monitor")
-    ext_state.clear_all()
-    client.set_monitor_enabled("Virtual-3", False)
-    client.set_monitor_enabled("Virtual-2", False)
-    wait_for_settle(1.0)
-
-    ext_state.enable_debug_logging(True)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override(WINDOWBOT_WM_CLASS, "RESTORE")
 

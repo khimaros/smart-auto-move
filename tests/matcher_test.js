@@ -248,6 +248,148 @@ function occupiedSlotWorkspace(m, winid) {
     m.destroy()
 }
 
+// #72: always-on-top (above) state must be saved and restored via SetAbove
+{
+    const m = makeMatcher()
+    const winid = 101
+    settle(m, winid, { ...makeDetails('Sticky Notes Utility', 100, 100), above: true })
+    const saved = m.getSerializableState()
+    check('#72: above state persisted in saved config',
+        saved[0]?.props?.configs?.[0]?.above === true,
+        JSON.stringify(saved[0]?.props?.configs?.[0]))
+
+    // reopen with above=false -> should emit SetAbove(true)
+    const m2 = makeMatcher(saved)
+    const result = m2.onWindowModified(102, 'window-created', { ...makeDetails('Sticky Notes Utility', 100, 100), above: false })
+    check('#72: SetAbove(true) emitted when restoring above window',
+        result.operations.some((op) => op.type === 'SetAbove' && op.args[0] === true),
+        JSON.stringify(result.operations))
+
+    m.destroy()
+    m2.destroy()
+}
+
+// #66: regex title matching in overrides (respecting order and resilient to invalid regex)
+{
+    const m = new WindowStateMatcher({
+        config: {
+            DEFAULT_SYNC_MODE: 'IGNORE',
+            OVERRIDES: {
+                'code': [
+                    { title: '[invalid-regex', match_type: 'regex', action: 'IGNORE' },
+                    { title: '.* - WorkProject - Visual Studio Code$', match_type: 'regex', action: 'RESTORE', threshold: 0.5 },
+                    { title_regex: 'Obsidian$', action: 'RESTORE', threshold: 0.4 },
+                    { action: 'IGNORE' },
+                ],
+            },
+        },
+        getMonitorCount: () => 1,
+        getMonitorGeometry: () => ({ x: 0, y: 0, width: 1280, height: 1024 }),
+        getConnectorForMonitor: () => 'Virtual-1',
+        getMonitorForConnector: () => 0,
+        getAvailableConnectors: () => ['Virtual-1'],
+    })
+
+    const p1 = m.getPolicyForWindow({ wm_class: 'code', title: 'main.ts - WorkProject - Visual Studio Code' })
+    check('#66: regex override with match_type=regex matches dynamic VS Code title',
+        p1.action === 'RESTORE' && p1.threshold === 0.5, JSON.stringify(p1))
+
+    const p2 = m.getPolicyForWindow({ wm_class: 'code', title: 'daily.md - Vault - Obsidian' })
+    check('#66: title_regex override matches dynamic Obsidian title',
+        p2.action === 'RESTORE' && p2.threshold === 0.4, JSON.stringify(p2))
+
+    const p3 = m.getPolicyForWindow({ wm_class: 'code', title: 'notes.txt - OtherProject - Visual Studio Code' })
+    check('#66: non-matching regex falls back to generic rule',
+        p3.action === 'IGNORE', JSON.stringify(p3))
+
+    m.destroy()
+}
+
+// #23: per-application startup/settle delay override
+{
+    const m = new WindowStateMatcher({
+        initialState: [makeSlot('Slow Electron App Window', 200, 200)],
+        config: {
+            OVERRIDES: {
+                'com.example.WindowBot': [{ action: 'RESTORE', settle_delay_ms: 4000, max_wait_ms: 8000 }],
+            },
+        },
+        getMonitorCount: () => 1,
+        getMonitorGeometry: () => ({ x: 0, y: 0, width: 1280, height: 1024 }),
+        getConnectorForMonitor: () => 'Virtual-1',
+        getMonitorForConnector: () => 0,
+        getAvailableConnectors: () => ['Virtual-1'],
+    })
+
+    const resEarly = m.onWindowModified(201, 'window-created', makeDetails('Slow Electron App Window', 400, 300))
+    const ws = m._windowStates.get(201)
+    check('#23: settle_delay_ms holds exact match in PENDING before delay elapses',
+        ws.state === 'PENDING' && resEarly.operations.length === 0,
+        `state=${ws.state} ops=${resEarly.operations.length}`)
+
+    ws.transitionTime = Date.now() - 4500
+    ws.lastEventTime = Date.now() - 1000
+    const resAfter = m.processPendingWindows()
+    check('#23: window restores once settle_delay_ms has elapsed',
+        ws.state !== 'PENDING' && resAfter.operations.some((op) => op.type === 'Place'),
+        `state=${ws.state} ops=${JSON.stringify(resAfter.operations)}`)
+
+    m.destroy()
+}
+
+// #55: optimal bipartite matching (Hungarian) beats greedy assignment when
+// multiple same-class pending windows decide simultaneously
+{
+    // Slot 0 (ws 0): "Alpha Document Report - Firefox"
+    // Slot 1 (ws 1): "Bravo Budget Sheet - Firefox"
+    // Win A (added FIRST to pending map): shares chars with BOTH, slightly closer to Slot 0
+    //   than Slot 1, so greedy steals Slot 0 from Win B.
+    // Win B (added SECOND): exact/near-exact match for Slot 0, poor match for Slot 1.
+    // Optimal assignment MUST pair Win B -> Slot 0 (ws 0) and Win A -> Slot 1 (ws 1).
+    const slotA = maxSlot('AAAAAAAAAABBBBBBBBBB', 0)
+    const slotB = maxSlot('CCCCCCCCCCDDDDDDDDDD', 1)
+    const m = new WindowStateMatcher({
+        initialState: [slotA, slotB],
+        config: { DEFAULT_MATCH_THRESHOLD: 0.4, MIN_SCORE_SPREAD: 0.0 },
+        getMonitorCount: () => 1,
+        getMonitorGeometry: () => ({ x: 0, y: 0, width: 1280, height: 1024 }),
+        getConnectorForMonitor: () => 'Virtual-1',
+        getMonitorForConnector: () => 0,
+        getAvailableConnectors: () => ['Virtual-1'],
+    })
+
+    // win 301 prefers slotA (0.55) over slotB (0.45), so greedy steals slotA;
+    // win 302 matches slotA (0.95) and not slotB (0.0). optimal assignment pairs
+    // win 302 -> slotA (ws 0) and win 301 -> slotB (ws 1).
+    const win1Details = maxDetails('AAAAAABBBBBCCCCCDDDD', 2)
+    const win2Details = maxDetails('AAAAAAAAAABBBBBBBBBX', 2)
+    m._windowStates.set(301, {
+        winid: 301, state: 'PENDING',
+        transitionTime: Date.now() - 5000, lastEventTime: Date.now() - 1000,
+        settleTimeoutId: null, targetConfig: null, details: win1Details, driftRetries: 0,
+    })
+    m._windowStates.set(302, {
+        winid: 302, state: 'PENDING',
+        transitionTime: Date.now() - 5000, lastEventTime: Date.now() - 1000,
+        settleTimeoutId: null, targetConfig: null, details: win2Details, driftRetries: 0,
+    })
+
+    const score1A = m.calculateWindowScore(win1Details, slotA)
+    const score1B = m.calculateWindowScore(win1Details, slotB)
+    const score2A = m.calculateWindowScore(win2Details, slotA)
+    const score2B = m.calculateWindowScore(win2Details, slotB)
+
+    // Ensure test setup actually exercises greedy conflict (win1 prefers A or close, while win2 strongly prefers A)
+    // Adjust win1 if needed: use titles where win1 slightly prefers slotA, win2 overwhelmingly prefers slotA
+    m.processPendingWindows()
+
+    check('#55: optimal assignment pairs win 302 with slot 0 (ws 0) and win 301 with slot 1 (ws 1)',
+        occupiedSlotWorkspace(m, 302) === 0 && occupiedSlotWorkspace(m, 301) === 1,
+        `win301->ws=${occupiedSlotWorkspace(m, 301)} win302->ws=${occupiedSlotWorkspace(m, 302)} scores=(${score1A.toFixed(2)},${score1B.toFixed(2)} | ${score2A.toFixed(2)},${score2B.toFixed(2)})`)
+
+    m.destroy()
+}
+
 if (failures > 0) {
     console.log(`${failures} check(s) failed`)
     // imports.system.exit is the portable way to set exit status in gjs

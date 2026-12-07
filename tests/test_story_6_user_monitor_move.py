@@ -16,26 +16,26 @@ Bug scenario (original):
 5. Window gets moved back to monitor 1, ignoring user's explicit choice
 
 LIFO connector preference example:
-1. Window starts on A        → prefs: [A]           → on A
-2. Attach B, user moves to B → prefs: [B, A]        → on B (USER)
-3. B disconnects             → prefs: [B, A]        → on A (FALLBACK)
-4. C connects                → prefs: [B, A]        → stays on A (B unavailable, C not in prefs)
-5. User moves to C           → prefs: [C, B, A]     → on C (USER)
-6. B connects                → prefs: [C, B, A]     → stays on C (C is top pref)
-7. C disconnects             → prefs: [C, B, A]     → on B (FALLBACK)
-8. B disconnects             → prefs: [C, B, A]     → on A (FALLBACK)
-9. C connects                → prefs: [C, B, A]     → MOVES TO C (top pref now available!)
+1. Window starts on A        -> prefs: [A]           -> on A
+2. Attach B, user moves to B -> prefs: [B, A]        -> on B (USER)
+3. B disconnects             -> prefs: [B, A]        -> on A (FALLBACK)
+4. C connects                -> prefs: [B, A]        -> stays on A (B unavailable, C not in prefs)
+5. User moves to C           -> prefs: [C, B, A]     -> on C (USER)
+6. B connects                -> prefs: [C, B, A]     -> stays on C (C is top pref)
+7. C disconnects             -> prefs: [C, B, A]     -> on B (FALLBACK)
+8. B disconnects             -> prefs: [C, B, A]     -> on A (FALLBACK)
+9. C connects                -> prefs: [C, B, A]     -> MOVES TO C (top pref now available!)
 """
 
 import time
 import datetime
 import pytest
 from vmtest import (
-    WindowControlClient, ExtensionState, PositionAssertion, TilePosition,
+    PositionAssertion, TilePosition,
     wait_for_settle, move_to_monitor_and_tile, tile_window,
     start_windowbot, kill_windowbot, find_windowbot_window,
     get_all_monitor_details, dump_window_details,
-    poll_until
+    wait_for_monitor_count,
 )
 
 
@@ -43,18 +43,7 @@ def log(msg):
     print(f"[{datetime.datetime.now().strftime('%H:%M:%S.%f')}] {msg}")
 
 
-def wait_for_monitor_count(client, count, timeout=10):
-    """Wait until monitor count equals expected count."""
-    def check():
-        monitors = get_all_monitor_details(refresh=True)
-        return len(monitors) == count
-
-    if not poll_until(check, timeout=timeout):
-        monitors = get_all_monitor_details(refresh=True)
-        raise RuntimeError(f"Timeout waiting for monitor count {count}. Current: {len(monitors)}")
-
-
-def test_user_monitor_move_respects_choice():
+def test_user_monitor_move_respects_choice(wc_client, ext_state):
     """
     Test that when user explicitly moves a window to a different monitor via
     "Move to monitor" context menu, the extension doesn't bounce it back.
@@ -79,21 +68,12 @@ def test_user_monitor_move_respects_choice():
     bouncing the window back.
     """
     log("=== User Monitor Move Respects Choice Test ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # 1. Clear all state
-    log(">>> Step 1: Clear all extension state")
-    ext_state.clear_all()
-
-    # 2. Ensure exactly two monitors are enabled (Virtual-1 and Virtual-2)
     log(">>> Step 2: Set up exactly 2 monitors (Virtual-1, Virtual-2)")
-    client.set_monitor_enabled("Virtual-3", False)  # Disable 3rd monitor if present
-    client.set_monitor_enabled("Virtual-2", True)   # Ensure 2nd monitor is enabled
-    wait_for_monitor_count(client, 2)
+    client.set_monitor_enabled("Virtual-2", True)
+    wait_for_monitor_count(2)
 
-    ext_state.enable_debug_logging(True)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -195,7 +175,7 @@ def test_user_monitor_move_respects_choice():
             kill_windowbot(pid)
 
 
-def test_drift_correction_on_same_monitor():
+def test_drift_correction_on_same_monitor(wc_client, ext_state):
     """
     Test that drift correction works correctly when staying on the same monitor.
 
@@ -203,14 +183,8 @@ def test_drift_correction_on_same_monitor():
     for position adjustments within a single monitor.
     """
     log("=== Drift Correction Same Monitor Test ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # Ensure clean state
-    log(">>> Cleanup & Setup")
-    ext_state.clear_all()
-    ext_state.enable_debug_logging(True)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -260,31 +234,23 @@ def test_drift_correction_on_same_monitor():
             kill_windowbot(pid)
 
 
-def test_lifo_preference_reconnect_moves_to_preferred():
+def test_lifo_preference_reconnect_moves_to_preferred(wc_client, ext_state):
     """
     Test LIFO connector preference: when preferred monitor reconnects, window moves to it.
 
     Scenario:
-    1. Window starts on monitor 0 (A)              → prefs: [A]
-    2. Enable monitor 1 (B), user moves to B       → prefs: [B, A]
-    3. Disable monitor 1 (B)                       → window falls back to A, prefs unchanged
-    4. Re-enable monitor 1 (B)                     → window should move BACK to B (top pref)
+    1. Window starts on monitor 0 (A)              -> prefs: [A]
+    2. Enable monitor 1 (B), user moves to B       -> prefs: [B, A]
+    3. Disable monitor 1 (B)                       -> window falls back to A, prefs unchanged
+    4. Re-enable monitor 1 (B)                     -> window should move BACK to B (top pref)
 
     This tests that when a user's preferred monitor reconnects, the window
     automatically moves back to it.
     """
     log("=== LIFO Preference: Reconnect Moves to Preferred ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # 1. Setup - start with single monitor
-    log(">>> Step 1: Setup with single monitor")
-    ext_state.clear_all()
-    client.set_monitor_enabled("Virtual-2", False)  # Disable Virtual-2
-    wait_for_monitor_count(client, 1)
-
-    ext_state.enable_debug_logging(True)
+    wait_for_monitor_count(1)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -311,7 +277,7 @@ def test_lifo_preference_reconnect_moves_to_preferred():
         # 3. Enable monitor 1 and move window there (USER ACTION)
         log(">>> Step 3: Enable monitor 1 and USER moves window there")
         client.set_monitor_enabled("Virtual-2", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(2.0)
 
         # User action: move to monitor 1 and tile (use combined function for reliability)
@@ -328,7 +294,7 @@ def test_lifo_preference_reconnect_moves_to_preferred():
         # 4. Disable monitor 1 - window should fall back to monitor 0
         log(">>> Step 4: Disable Virtual-2 (B disconnects)")
         client.set_monitor_enabled("Virtual-2", False)
-        wait_for_monitor_count(client, 1)
+        wait_for_monitor_count(1)
         wait_for_settle(3.0)
 
         win = client.get_details(win.id)
@@ -340,7 +306,7 @@ def test_lifo_preference_reconnect_moves_to_preferred():
         # 5. Re-enable monitor 1 - window should move BACK to it (top preference)
         log(">>> Step 5: Re-enable Virtual-2 (B reconnects)")
         client.set_monitor_enabled("Virtual-2", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(3.0)
 
         # Poll to check window moves back to Virtual-2
@@ -373,29 +339,23 @@ def test_lifo_preference_reconnect_moves_to_preferred():
         client.set_monitor_enabled("Virtual-2", True)
 
 
-def test_lifo_preference_user_override():
+def test_lifo_preference_user_override(wc_client, ext_state):
     """
     Test that user can override LIFO preference by explicitly moving to a different monitor.
 
     Scenario:
-    1. Window starts on monitor 0, user moves to monitor 1  → prefs: [B, A]
-    2. User explicitly moves back to monitor 0              → prefs: [A, B]
-    3. Monitor 1 disconnects and reconnects                 → window stays on 0 (now top pref)
+    1. Window starts on monitor 0, user moves to monitor 1  -> prefs: [B, A]
+    2. User explicitly moves back to monitor 0              -> prefs: [A, B]
+    3. Monitor 1 disconnects and reconnects                 -> window stays on 0 (now top pref)
 
     This tests that user's most recent explicit choice always wins.
     """
     log("=== LIFO Preference: User Override ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # Setup
-    log(">>> Setup")
-    ext_state.clear_all()
     client.set_monitor_enabled("Virtual-2", True)
-    wait_for_monitor_count(client, 2)
+    wait_for_monitor_count(2)
 
-    ext_state.enable_debug_logging(True)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -432,11 +392,11 @@ def test_lifo_preference_user_override():
         # 3. Disconnect and reconnect Virtual-2
         log(">>> Step 3: Disconnect and reconnect Virtual-2")
         client.set_monitor_enabled("Virtual-2", False)
-        wait_for_monitor_count(client, 1)
+        wait_for_monitor_count(1)
         wait_for_settle(2.0)
 
         client.set_monitor_enabled("Virtual-2", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(3.0)
 
         # Window should STAY on Virtual-1 (now top preference after user override)
@@ -457,36 +417,25 @@ def test_lifo_preference_user_override():
             kill_windowbot(pid)
 
 
-def test_lifo_three_monitor_full_scenario():
+def test_lifo_three_monitor_full_scenario(wc_client, ext_state):
     """
     Test the full LIFO connector preference scenario with 3 monitors.
 
     This tests the complete example from the docstring:
-    1. Window starts on A (Virtual-1)    → prefs: [A]           → on A
-    2. Attach B, user moves to B         → prefs: [B, A]        → on B (USER)
-    3. B disconnects                     → prefs: [B, A]        → on A (FALLBACK)
-    4. C connects                        → prefs: [B, A]        → stays on A (B unavail, C not in prefs)
-    5. User moves to C                   → prefs: [C, B, A]     → on C (USER)
-    6. B connects                        → prefs: [C, B, A]     → stays on C (C is top pref)
-    7. C disconnects                     → prefs: [C, B, A]     → on B (FALLBACK)
-    8. B disconnects                     → prefs: [C, B, A]     → on A (FALLBACK)
-    9. C connects                        → prefs: [C, B, A]     → MOVES TO C (top pref now available!)
+    1. Window starts on A (Virtual-1)    -> prefs: [A]           -> on A
+    2. Attach B, user moves to B         -> prefs: [B, A]        -> on B (USER)
+    3. B disconnects                     -> prefs: [B, A]        -> on A (FALLBACK)
+    4. C connects                        -> prefs: [B, A]        -> stays on A (B unavail, C not in prefs)
+    5. User moves to C                   -> prefs: [C, B, A]     -> on C (USER)
+    6. B connects                        -> prefs: [C, B, A]     -> stays on C (C is top pref)
+    7. C disconnects                     -> prefs: [C, B, A]     -> on B (FALLBACK)
+    8. B disconnects                     -> prefs: [C, B, A]     -> on A (FALLBACK)
+    9. C connects                        -> prefs: [C, B, A]     -> MOVES TO C (top pref now available!)
     """
     log("=== LIFO Three Monitor Full Scenario ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # A = Virtual-1, B = Virtual-2, C = Virtual-3
-
-    # Setup: Start with only Virtual-1 (A)
-    log(">>> Setup: Start with single monitor (Virtual-1)")
-    ext_state.clear_all()
-    client.set_monitor_enabled("Virtual-2", False)
-    client.set_monitor_enabled("Virtual-3", False)
-    wait_for_monitor_count(client, 1)
-
-    ext_state.enable_debug_logging(True)
+    wait_for_monitor_count(1)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -514,7 +463,7 @@ def test_lifo_three_monitor_full_scenario():
         # Step 2: Attach B (Virtual-2), user moves to B
         log(">>> Step 2: Attach Virtual-2 (B), user moves window there")
         client.set_monitor_enabled("Virtual-2", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(2.0)
 
         move_to_monitor_and_tile(client, win.id, 1, TilePosition.RIGHT)
@@ -528,7 +477,7 @@ def test_lifo_three_monitor_full_scenario():
         # Step 3: B disconnects, window falls back to A
         log(">>> Step 3: Disconnect Virtual-2 (B), fallback to Virtual-1 (A)")
         client.set_monitor_enabled("Virtual-2", False)
-        wait_for_monitor_count(client, 1)
+        wait_for_monitor_count(1)
         wait_for_settle(3.0)
 
         win = client.get_details(win.id)
@@ -539,7 +488,7 @@ def test_lifo_three_monitor_full_scenario():
         # Step 4: C connects, window stays on A (B unavail, C not in prefs)
         log(">>> Step 4: Connect Virtual-3 (C), window should stay on Virtual-1 (A)")
         client.set_monitor_enabled("Virtual-3", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(3.0)
 
         win = client.get_details(win.id)
@@ -572,7 +521,7 @@ def test_lifo_three_monitor_full_scenario():
         client.set_monitor_enabled("Virtual-2", True)
         enabled_after = client.get_enabled_connectors()
         log(f">>>   After enabling Virtual-2: {enabled_after}")
-        wait_for_monitor_count(client, 3)
+        wait_for_monitor_count(3)
         wait_for_settle(3.0)
 
         win = client.get_details(win.id)
@@ -586,7 +535,7 @@ def test_lifo_three_monitor_full_scenario():
         # Step 7: C disconnects, window falls back to B
         log(">>> Step 7: Disconnect Virtual-3 (C), fallback to Virtual-2 (B)")
         client.set_monitor_enabled("Virtual-3", False)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(3.0)
 
         win = client.get_details(win.id)
@@ -600,7 +549,7 @@ def test_lifo_three_monitor_full_scenario():
         # Step 8: B disconnects, window falls back to A
         log(">>> Step 8: Disconnect Virtual-2 (B), fallback to Virtual-1 (A)")
         client.set_monitor_enabled("Virtual-2", False)
-        wait_for_monitor_count(client, 1)
+        wait_for_monitor_count(1)
         wait_for_settle(3.0)
 
         win = client.get_details(win.id)
@@ -614,7 +563,7 @@ def test_lifo_three_monitor_full_scenario():
         # Step 9: C connects, window MOVES TO C (top pref now available!)
         log(">>> Step 9: Connect Virtual-3 (C), window should MOVE BACK to it")
         client.set_monitor_enabled("Virtual-3", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(3.0)
 
         # Poll to verify window moves to Virtual-3
@@ -648,29 +597,23 @@ def test_lifo_three_monitor_full_scenario():
         client.set_monitor_enabled("Virtual-2", True)
 
 
-def test_fallback_does_not_update_preference():
+def test_fallback_does_not_update_preference(wc_client, ext_state):
     """
     Test that extension fallback (due to monitor disconnect) does NOT update preference.
 
     Scenario:
-    1. User moves window to monitor 1                       → prefs: [B, A]
-    2. Monitor 1 disconnects, window falls back to 0        → prefs: [B, A] (unchanged!)
-    3. Monitor 1 reconnects                                 → window moves to 1 (still top pref)
+    1. User moves window to monitor 1                       -> prefs: [B, A]
+    2. Monitor 1 disconnects, window falls back to 0        -> prefs: [B, A] (unchanged!)
+    3. Monitor 1 reconnects                                 -> window moves to 1 (still top pref)
 
     Key: The fallback to monitor 0 should NOT add monitor 0 to front of prefs.
     """
     log("=== Fallback Does Not Update Preference ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # Setup with 2 monitors
-    log(">>> Setup with 2 monitors")
-    ext_state.clear_all()
     client.set_monitor_enabled("Virtual-2", True)
-    wait_for_monitor_count(client, 2)
+    wait_for_monitor_count(2)
 
-    ext_state.enable_debug_logging(True)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -697,7 +640,7 @@ def test_fallback_does_not_update_preference():
         # 2. Disconnect Virtual-2 - fallback to Virtual-1
         log(">>> Step 2: Disconnect Virtual-2 (fallback to Virtual-1, but prefs unchanged)")
         client.set_monitor_enabled("Virtual-2", False)
-        wait_for_monitor_count(client, 1)
+        wait_for_monitor_count(1)
         wait_for_settle(3.0)
 
         win = client.get_details(win.id)
@@ -708,7 +651,7 @@ def test_fallback_does_not_update_preference():
         # 3. Reconnect Virtual-2 - should move back since Virtual-2 is still top pref
         log(">>> Step 3: Reconnect Virtual-2 - window should return to it")
         client.set_monitor_enabled("Virtual-2", True)
-        wait_for_monitor_count(client, 2)
+        wait_for_monitor_count(2)
         wait_for_settle(3.0)
 
         win = client.get_details(win.id)

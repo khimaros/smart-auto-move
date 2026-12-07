@@ -12,6 +12,7 @@ build:
 		--extra-source=lib/ \
 		--extra-source=ui/ \
 		-o build/
+	zip -d build/$(UUID).shell-extension.zip lib/dbus.js
 .PHONY: build
 
 clean:
@@ -32,13 +33,31 @@ schemas: schemas/gschemas.compiled
 schemas/gschemas.compiled: schemas/*.gschema.xml
 	glib-compile-schemas ./schemas/
 
+test:
+	gjs -m tests/matcher_test.js
+	gjs -m tests/common_test.js
+.PHONY: test
+
 test-e2e:
 	scripts/vm-test.sh start
 	scripts/vm-test.sh install
-	scripts/vm-test.sh reboot
-	VM_EXEC_TIMEOUT=600 scripts/vm-test.sh user-shell \
-		"cd /srv/smart-auto-move/tests && python3 -m pytest -v -s --tb=short -p no:cacheprovider . 2>&1"
+	scripts/vm-test.sh logout
+	scripts/vm-test.sh pytest
 .PHONY: test-e2e
+
+test-e2e-all:
+	scripts/vm-test.sh pytest-all
+.PHONY: test-e2e-all
+
+precommit: schemas test build
+	python3 -m py_compile tests/*.py
+	bash -n scripts/vm-test.sh
+	@python3 -c 'import pathlib, sys; files = [p for p in pathlib.Path(".").rglob("*") if p.is_file() and p.suffix in {".js", ".py", ".sh", ".xml", ".json", ".md"} and ".git" not in p.parts and "build" not in p.parts]; bad = [str(p) for p in files if not p.read_bytes().isascii()]; sys.exit("non-ascii in: " + ", ".join(bad)) if bad else print("ascii check ok")'
+.PHONY: precommit
+
+lint: build
+	uvx shexli build/$(UUID).shell-extension.zip
+.PHONY: lint
 
 log:
 	journalctl -f /usr/bin/gnome-shell /usr/bin/gjs

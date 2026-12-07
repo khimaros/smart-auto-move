@@ -36,7 +36,7 @@
 
 ### Breaking Changes
 
-**⚠️ IMPORTANT: Automatic Migration from v35**
+**IMPORTANT: Automatic Migration from v35**
 
 When upgrading from v35 or earlier, the extension will automatically:
 - **Clear all saved window positions** - The internal data structure has changed significantly and cannot be automatically converted

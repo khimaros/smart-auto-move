@@ -17,23 +17,12 @@ Config timeline (title_migration_tracking.conf):
 - 26s: Change short title to exact long title
 """
 
-import time
 from vmtest import (
-    wait_for_settle, place_and_settle, poll_until,
+    wait_for_settle, place_and_settle, poll_until, terminate_process,
 )
 
 TITLE_LONG = "Project Management Dashboard - Q4 Report"
 TITLE_SHORT = "Project Manager"
-
-
-def terminate_process(proc, timeout=5):
-    """Safely terminate a process."""
-    proc.terminate()
-    try:
-        proc.wait(timeout=timeout)
-    except Exception:
-        proc.kill()
-    time.sleep(1.0)
 
 
 class TestStory9:

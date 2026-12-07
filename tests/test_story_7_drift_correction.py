@@ -50,7 +50,7 @@ def wait_for_title_change(client, win_id, target_title, timeout=10.0):
     return poll_until(check, timeout=timeout, poll=0.2)
 
 
-def test_drift_correction_evolution_like():
+def test_drift_correction_evolution_like(wc_client, ext_state):
     """
     Test drift correction with Evolution-like timing (delayed title change).
 
@@ -64,15 +64,8 @@ def test_drift_correction_evolution_like():
     After fix: Window should end up at correct RIGHT-tiled position.
     """
     log("=== Evolution-like Drift Correction Test ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # 1. Clear all state
-    log(">>> Step 1: Clear all extension state")
-    ext_state.clear_all()
-
-    ext_state.enable_debug_logging(True)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -156,21 +149,15 @@ def test_drift_correction_evolution_like():
             kill_windowbot(pid)
 
 
-def test_drift_correction_multiple_restarts():
+def test_drift_correction_multiple_restarts(wc_client, ext_state):
     """
     Test that drift correction works across multiple window restarts.
 
     This tests that the issue is consistent and not a one-time race condition.
     """
     log("=== Drift Correction Multiple Restarts Test ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # Clear all state
-    log(">>> Cleanup & Setup")
-    ext_state.clear_all()
-    ext_state.enable_debug_logging(True)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 
@@ -220,21 +207,15 @@ def test_drift_correction_multiple_restarts():
             kill_windowbot(pid)
 
 
-def test_drift_correction_left_tile():
+def test_drift_correction_left_tile(wc_client, ext_state):
     """
     Test drift correction for LEFT-tiled windows as well.
 
     Ensures the issue is specific to drift correction logic, not tiling direction.
     """
     log("=== Drift Correction LEFT Tile Test ===")
+    client = wc_client
 
-    client = WindowControlClient()
-    ext_state = ExtensionState()
-
-    # Clear all state
-    log(">>> Cleanup & Setup")
-    ext_state.clear_all()
-    ext_state.enable_debug_logging(True)
     ext_state.set_sync_mode("RESTORE")
     ext_state.set_override("com.example.WindowBot", "RESTORE")
 

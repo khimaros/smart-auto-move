@@ -2,6 +2,7 @@
 
 import GObject from "gi://GObject";
 import Adw from "gi://Adw";
+import Gdk from "gi://Gdk";
 import Gtk from "gi://Gtk";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
@@ -10,262 +11,108 @@ import Pango from "gi://Pango";
 import { ExtensionPreferences } from "resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js";
 import * as Common from "./common.js";
 import { debug, setDebugEnabled } from "./lib/utils.js";
+import {
+  ApplicationChooserDialog,
+  WindowChooserDialog,
+  RuleEditorDialog,
+  TitleScoreTestDialog,
+  SavedWindowDetailsDialog,
+  createDbusProxy,
+} from "./lib/prefs-dialogs.js";
 
-/**
- * Base class for chooser dialogs with search and list selection.
- * Subclasses must implement _loadItems() and _emitResponse().
- */
-const BaseChooserDialog = GObject.registerClass(
-  {
-    GTypeName: "BaseChooserDialog",
-    Properties: {
-      "dialog-title": GObject.ParamSpec.string(
-        "dialog-title",
-        "Dialog Title",
-        "The title of the dialog",
-        GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT_ONLY,
-        ""
-      ),
-    },
-  },
-  class BaseChooserDialog extends Adw.Window {
-    _init(props = {}) {
-      super._init({
-        modal: true,
-        title: props.dialogTitle || "",
-        width_request: 450,
-        height_request: 600,
-        destroy_with_parent: true,
-        ...props,
-      });
+const DEFAULT_PREFS_WIDTH = 1040;
+const DEFAULT_PREFS_HEIGHT = 700;
+const GENERAL_CLAMP_MAX_SIZE = 920;
+const WIDE_CLAMP_MAX_SIZE = 2400;
+const WIDE_CLAMP_TIGHTENING = 1800;
+const DND_CSS = `
+.sam-drop-target {
+  box-shadow: inset 0 2px 0 @accent_color;
+}
+`;
 
-      const box = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL,
-        spacing: 6,
-      });
-      this.set_content(box);
+function makeStringContentProvider(text) {
+  const value = new GObject.Value();
+  value.init(GObject.TYPE_STRING);
+  value.set_string(text);
+  return Gdk.ContentProvider.new_for_value(value);
+}
 
-      const headerBar = new Adw.HeaderBar({});
-      box.append(headerBar);
+function getRowWidget(cellChild) {
+  // Gtk.ColumnView hierarchy: rowWidget -> cellWidget -> cellChild
+  return cellChild?.get_parent?.()?.get_parent?.() || cellChild;
+}
 
-      this._searchEntry = new Gtk.SearchEntry({
-        placeholder_text: "Search...",
-        hexpand: true,
-      });
-      headerBar.set_title_widget(this._searchEntry);
-
-      const scrolledWindow = new Gtk.ScrolledWindow({
-        hscrollbar_policy: Gtk.PolicyType.NEVER,
-        vscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
-        hexpand: true,
-        vexpand: true,
-      });
-      box.append(scrolledWindow);
-
-      this._listBox = new Gtk.ListBox({
-        selection_mode: Gtk.SelectionMode.SINGLE,
-      });
-      scrolledWindow.set_child(this._listBox);
-
-      this._listBox.set_filter_func((row) => {
-        const filterText = this._searchEntry.get_text().toLowerCase();
-        if (!filterText) return true;
-        return row._searchableText?.includes(filterText) ?? true;
-      });
-
-      this._searchEntry.connect("search-changed", () => {
-        this._listBox.invalidate_filter();
-      });
-
-      const addButton = new Gtk.Button({
-        label: "Add",
-        css_classes: ["suggested-action"],
-      });
-      addButton.set_sensitive(false);
-      headerBar.pack_end(addButton);
-
-      const cancelButton = new Gtk.Button({ label: "Cancel" });
-      headerBar.pack_start(cancelButton);
-
-      this._listBox.connect("row-selected", () => {
-        addButton.set_sensitive(this._listBox.get_selected_row() !== null);
-      });
-
-      this._listBox.connect("row-activated", (_list, row) => {
-        if (row) {
-          this._emitResponse(row);
-          this.close();
-        }
-      });
-
-      addButton.connect("clicked", () => {
-        const selectedRow = this._listBox.get_selected_row();
-        if (selectedRow) {
-          this._emitResponse(selectedRow);
-        }
-        this.close();
-      });
-
-      cancelButton.connect("clicked", () => this.close());
-
-      this._loadItems();
-    }
-
-    /** Override in subclass to populate list items */
-    _loadItems() {}
-
-    /** Override in subclass to emit response with appropriate values */
-    _emitResponse(_row) {}
-  },
-);
-
-const ApplicationChooserDialog = GObject.registerClass(
-  {
-    GTypeName: "ApplicationChooserDialog",
-    Signals: {
-      response: { param_types: [GObject.TYPE_STRING] },
-    },
-  },
-  class ApplicationChooserDialog extends BaseChooserDialog {
-    _init(props = {}) {
-      super._init({ dialogTitle: "Add Application Override", ...props });
-    }
-
-    _loadItems() {
-      const apps = Gio.AppInfo.get_all().sort((a, b) => {
-        const nameA = a.get_name()?.toLowerCase() || "";
-        const nameB = b.get_name()?.toLowerCase() || "";
-        return nameA.localeCompare(nameB);
-      });
-
-      for (const app of apps) {
-        if (!app.get_name()) continue;
-
-        const row = new Adw.ActionRow({
-          title: GLib.markup_escape_text(app.get_name(), -1),
-          activatable: true,
-        });
-        row._appId = app.get_id();
-        row._searchableText = app.get_name().toLowerCase();
-
-        const icon = new Gtk.Image({
-          gicon: app.get_icon(),
-          pixel_size: 32,
-          margin_end: 12,
-        });
-        row.add_prefix(icon);
-
-        this._listBox.append(row);
-      }
-    }
-
-    _emitResponse(row) {
-      this.emit("response", row._appId);
+const SavedWindowItem = GObject.registerClass(
+  { GTypeName: "SAMSavedWindowItem" },
+  class SavedWindowItem extends GObject.Object {
+    _init(data) {
+      super._init();
+      this.data = data;
     }
   },
 );
 
-const SmartAutoMoveProxy = Gio.DBusProxy.makeProxyWrapper(
-  Common.DBUS_INTERFACE,
-);
-
-const WindowChooserDialog = GObject.registerClass(
-  {
-    GTypeName: "WindowChooserDialog",
-    Signals: {
-      response: { param_types: [GObject.TYPE_STRING, GObject.TYPE_STRING] },
-    },
-  },
-  class WindowChooserDialog extends BaseChooserDialog {
-    _init(props = {}) {
-      this._dbus = new SmartAutoMoveProxy(
-        Gio.DBus.session,
-        Common.DBUS_NAME,
-        Common.DBUS_PATH,
-      );
-      super._init({ dialogTitle: "Add Window Override", ...props });
-    }
-
-    _loadItems() {
-      debug("prefs", "calling ListWindows");
-      this._dbus.ListWindowsRemote((result, err) => {
-        if (err) {
-          debug("prefs", `ListWindows error: ${err}`, true);
-          return;
-        }
-        const [windows_json] = result;
-        debug("prefs", `ListWindows returned JSON: ${windows_json}`);
-        const windows = JSON.parse(windows_json);
-        windows.sort((a, b) => {
-          const nameA = a.title?.toLowerCase() || "";
-          const nameB = b.title?.toLowerCase() || "";
-          return nameA.localeCompare(nameB);
-        });
-
-        for (const win of windows) {
-          const row = new Adw.ActionRow({
-            title: GLib.markup_escape_text(win.title, -1),
-            subtitle: GLib.markup_escape_text(win.wsh, -1),
-            activatable: true,
-          });
-          row._wsh = win.wsh;
-          row._title = win.title;
-          row._searchableText = (win.title + " " + win.wsh).toLowerCase();
-
-          if (win.app_icon) {
-            const icon = new Gtk.Image({
-              gicon: Gio.icon_new_for_string(win.app_icon),
-              pixel_size: 32,
-              margin_end: 12,
-            });
-            row.add_prefix(icon);
-          }
-          this._listBox.append(row);
-        }
-      });
-    }
-
-    _emitResponse(row) {
-      this.emit("response", row._wsh, row._title);
+const OverrideRuleItem = GObject.registerClass(
+  { GTypeName: "SAMOverrideRuleItem" },
+  class OverrideRuleItem extends GObject.Object {
+    _init(data) {
+      super._init();
+      this.data = data;
     }
   },
 );
 
-const TemplatesBox = GObject.registerClass(
-  {
-    GTypeName: "templates",
-    Template: GLib.path_get_dirname(import.meta.url) + "/ui/templates-gtk4.ui",
-    InternalChildren: [
-      "section-header-label",
-      "override-template-listboxrow",
-      "override-label",
-      "override-threshold-spin",
-      "override-action-combo",
-      "override-delete-button",
-      "saved-window-template-listboxrow",
-      "saved-window-label",
-      "saved-window-delete-button",
-      "saved-window-ignore-button",
-      "saved-window-ignore-any-button",
-    ],
-  },
-  class TemplatesBox extends Gtk.Box {},
-);
-
-/** Helper to disconnect all signals from a list of [widget, signalId] pairs */
-function disconnectSignals(connections) {
-  for (const [widget, signalId] of connections) {
-    widget.disconnect(signalId);
+function disconnectCellSignals(widget) {
+  if (!widget?._signals) return;
+  for (const [obj, id] of widget._signals) {
+    obj.disconnect(id);
   }
+  widget._signals = [];
+}
+
+function widenPreferencesPage(page, maxSize = WIDE_CLAMP_MAX_SIZE, tightening = WIDE_CLAMP_TIGHTENING) {
+  const queue = [page];
+  while (queue.length > 0) {
+    const node = queue.shift();
+    if (node instanceof Adw.Clamp) {
+      node.set_maximum_size(maxSize);
+      node.set_tightening_threshold(tightening);
+      return;
+    }
+    let child = node.get_first_child?.();
+    while (child) {
+      queue.push(child);
+      child = child.get_next_sibling();
+    }
+  }
+}
+
+function formatPlacement(props) {
+  const cfgs = props?.configs;
+  if (!Array.isArray(cfgs) || cfgs.length === 0) return "-";
+  const cfg = cfgs[0];
+  const conn = cfg.connector || "?";
+  const ws = cfg.workspace !== undefined ? `WS ${cfg.workspace + 1}` : "";
+  const top = cfg.above ? " [top]" : "";
+  return `${conn} ${ws}${top}`.trim();
 }
 
 export default class SAMPreferences extends ExtensionPreferences {
   fillPreferencesWindow(window) {
     const settings = this.getSettings();
     setDebugEnabled(settings.get_boolean(Common.SETTINGS_KEY_DEBUG_LOGGING));
+    window.set_default_size(DEFAULT_PREFS_WIDTH, DEFAULT_PREFS_HEIGHT);
+
+    const cssProvider = new Gtk.CssProvider();
+    cssProvider.load_from_string(DND_CSS);
+    Gtk.StyleContext.add_provider_for_display(
+      Gdk.Display.get_default(),
+      cssProvider,
+      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
 
     const builder = new Gtk.Builder();
-
     try {
       builder.add_from_file(this.uiFile);
     } catch (e) {
@@ -273,15 +120,21 @@ export default class SAMPreferences extends ExtensionPreferences {
       throw e;
     }
 
-    window.add(builder.get_object("general-page"));
-    window.add(builder.get_object("saved-windows-page"));
-    window.add(builder.get_object("overrides-page"));
+    const generalPage = builder.get_object("general-page");
+    const savedPage = builder.get_object("saved-windows-page");
+    const overridesPage = builder.get_object("overrides-page");
 
-    // Track signal handlers for cleanup
+    window.add(generalPage);
+    window.add(savedPage);
+    window.add(overridesPage);
+
+    widenPreferencesPage(generalPage, GENERAL_CLAMP_MAX_SIZE, GENERAL_CLAMP_MAX_SIZE);
+    widenPreferencesPage(savedPage);
+    widenPreferencesPage(overridesPage);
+
     this._signalHandlers = { overrides: null, savedWindows: null };
 
-    /// GENERAL
-
+    // GENERAL
     Common.SETTINGS_CONFIG.forEach((c) => {
       if (!c.widgetId) return;
       const widget = builder.get_object(c.widgetId);
@@ -292,373 +145,668 @@ export default class SAMPreferences extends ExtensionPreferences {
       settings.bind(c.key, widget, c.property, Gio.SettingsBindFlags.DEFAULT);
     });
 
-    /// SAVED WINDOWS
+    // SAVED WINDOWS (#19, #37)
+    this._setupSavedWindowsPage(builder, settings, window);
 
-    let saved_windows_list_widget = builder.get_object("saved-windows-listbox");
-    let saved_windows_list_objects = [];
-    let saved_windows_cleanup_widget = builder.get_object(
-      "saved-windows-cleanup-button",
-    );
-    saved_windows_cleanup_widget.connect("clicked", () => {
-      deleteNonOccupiedWindows(this);
-    });
+    // OVERRIDES (#7, #8, #11, #12, #19, #23, #37, #66, #72)
+    this._setupOverridesPage(builder, settings, window);
 
-    let saved_windows_filter_widget = builder.get_object(
-      "saved-windows-filter-entry",
-    );
-    const filter_func = (row) => {
-      const filter_text = saved_windows_filter_widget.get_text().toLowerCase();
-      if (!filter_text) return true;
-
-      // Saved window rows have this property.
-      if (row.searchable_text) {
-        return row.searchable_text.includes(filter_text);
+    window.connect("close-request", () => {
+      if (this._signalHandlers.savedWindows) {
+        settings.disconnect(this._signalHandlers.savedWindows);
+        this._signalHandlers.savedWindows = null;
       }
+      if (this._signalHandlers.overrides) {
+        settings.disconnect(this._signalHandlers.overrides);
+        this._signalHandlers.overrides = null;
+      }
+      return false;
+    });
+  }
 
-      // Everything else (like the cleanup button row) is not filtered.
-      return true;
-    };
-    saved_windows_list_widget.set_filter_func(filter_func);
-    saved_windows_filter_widget.connect("search-changed", () => {
-      saved_windows_list_widget.invalidate_filter();
+  _setupSavedWindowsPage(builder, settings, window) {
+    const cleanupBtn = builder.get_object("saved-windows-cleanup-button");
+    const filterEntry = builder.get_object("saved-windows-filter-entry");
+    const scrolled = builder.get_object("saved-windows-scrolled");
+
+    this._savedStore = new Gio.ListStore({ item_type: SavedWindowItem.$gtype });
+    const filter = new Gtk.CustomFilter();
+    filter.set_filter_func((item) => {
+      const q = filterEntry.get_text().toLowerCase().trim();
+      if (!q) return true;
+      return item.data.searchText.includes(q);
+    });
+    const filterModel = new Gtk.FilterListModel({ model: this._savedStore, filter });
+    const selection = new Gtk.NoSelection({ model: filterModel });
+
+    const columnView = new Gtk.ColumnView({
+      model: selection,
+      single_click_activate: true,
+      show_column_separators: true,
+      show_row_separators: true,
+      hexpand: true,
+      vexpand: true,
     });
 
-    loadSavedWindowsSetting(
-      this,
-      saved_windows_list_widget,
-      saved_windows_list_objects,
-    );
+    columnView.append_column(this._makeTextColumn("Application", 200, false, (d) => d.wsh));
+    columnView.append_column(this._makeTitleColumn("Window Title"));
+    columnView.append_column(this._makeSavedActionsColumn(settings, window));
+
+    columnView.connect("activate", (_view, pos) => {
+      const item = filterModel.get_item(pos);
+      if (!item?.data?.entry) return;
+      const dialog = new SavedWindowDetailsDialog({
+        transient_for: window.get_root(),
+        entry: item.data.entry,
+      });
+      dialog.present();
+    });
+
+    scrolled.set_child(columnView);
+    filterEntry.connect("search-changed", () => filter.changed(Gtk.FilterChange.DIFFERENT));
+    cleanupBtn.connect("clicked", () => this._deleteNonOccupiedWindows(settings));
+
+    this._reloadSavedWindows(settings);
     this._signalHandlers.savedWindows = settings.connect(
-      "changed::" + Common.SETTINGS_KEY_SAVED_WINDOWS,
-      () => {
-        loadSavedWindowsSetting(
-          this,
-          saved_windows_list_widget,
-          saved_windows_list_objects,
-        );
-      },
+      `changed::${Common.SETTINGS_KEY_SAVED_WINDOWS}`,
+      () => this._reloadSavedWindows(settings),
     );
+  }
 
-    /// OVERRIDES
+  _makeTextColumn(title, fixedWidth, expand, getter) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect("setup", (_f, item) => {
+      item.set_child(new Gtk.Label({
+        halign: Gtk.Align.START,
+        ellipsize: Pango.EllipsizeMode.END,
+        hexpand: true,
+      }));
+    });
+    factory.connect("bind", (_f, item) => {
+      const label = item.get_child();
+      const text = getter(item.get_item().data) || "";
+      label.set_label(text);
+      label.set_tooltip_text(text);
+    });
+    return new Gtk.ColumnViewColumn({
+      title,
+      factory,
+      resizable: true,
+      expand,
+      fixed_width: fixedWidth,
+    });
+  }
 
-    const overrides_list_objects = [];
-    const overrides_list_widget = builder.get_object("overrides-listbox");
-    const overrides_add_application_widget = builder.get_object(
-      "overrides-add-application-button",
-    );
-    overrides_add_application_widget.connect("clicked", () => {
-      const dialog = new ApplicationChooserDialog({
-        transient_for: window.get_root(),
+  _makeTitleColumn(title) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect("setup", (_f, item) => {
+      item.set_child(new Gtk.Label({
+        halign: Gtk.Align.START,
+        ellipsize: Pango.EllipsizeMode.END,
+        hexpand: true,
+      }));
+    });
+    factory.connect("bind", (_f, item) => {
+      const label = item.get_child();
+      const d = item.get_item().data;
+      label.set_label(d.title || "(untitled)");
+      label.set_tooltip_text(d.title || "(untitled)");
+      const attrs = Pango.AttrList.new();
+      if (!d.occupied) attrs.insert(Pango.attr_strikethrough_new(true));
+      label.set_attributes(attrs);
+    });
+    return new Gtk.ColumnViewColumn({
+      title,
+      factory,
+      resizable: true,
+      expand: true,
+    });
+  }
+
+  _makeSavedActionsColumn(settings, window) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect("setup", (_f, item) => {
+      const box = new Gtk.Box({ spacing: 4, valign: Gtk.Align.CENTER });
+      const overrideBtn = new Gtk.Button({
+        icon_name: "list-add-symbolic",
+        tooltip_text: "Create override rule",
       });
-      dialog.connect("response", (_source, appId) => {
-        if (appId) {
-          const normalizedAppId = appId.endsWith(".desktop")
-            ? appId.slice(0, -".desktop".length)
-            : appId;
-          const overrides = Common.parseOverrides(
-            settings.get_string(Common.SETTINGS_KEY_OVERRIDES),
-          );
-          if (!overrides[normalizedAppId]) {
-            overrides[normalizedAppId] = [];
-          }
-          overrides[normalizedAppId].push({
-            action: "IGNORE",
-            threshold: settings.get_double(Common.SETTINGS_KEY_MATCH_THRESHOLD),
+      const delBtn = new Gtk.Button({
+        icon_name: "user-trash-symbolic",
+        tooltip_text: "Forget saved window",
+      });
+      box.append(overrideBtn);
+      box.append(delBtn);
+      box._overrideBtn = overrideBtn;
+      box._delBtn = delBtn;
+      box._signals = [];
+      item.set_child(box);
+    });
+    factory.connect("bind", (_f, item) => {
+      const box = item.get_child();
+      disconnectCellSignals(box);
+      const d = item.get_item().data;
+
+      box._signals.push([
+        box._overrideBtn,
+        box._overrideBtn.connect("clicked", () => {
+          const dialog = new RuleEditorDialog({
+            transient_for: window.get_root(),
+            appClass: d.wsh,
+            rule: { title: d.title, action: "IGNORE" },
           });
-          GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            settings.set_string(
-              Common.SETTINGS_KEY_OVERRIDES,
-              JSON.stringify(overrides),
-            );
-            return GLib.SOURCE_REMOVE;
+          dialog.connect("saved", (_src, wsh, ruleJson) => {
+            const rule = JSON.parse(ruleJson);
+            this._addOverride(settings, wsh, rule, Boolean(rule.title));
           });
+          dialog.present();
+        }),
+      ]);
+      box._signals.push([
+        box._delBtn,
+        box._delBtn.connect("clicked", () => {
+          this._deleteSavedWindowIndex(settings, d.rawIndex);
+        }),
+      ]);
+    });
+    factory.connect("unbind", (_f, item) => disconnectCellSignals(item.get_child()));
+
+    return new Gtk.ColumnViewColumn({
+      title: "Actions",
+      factory,
+      resizable: false,
+      fixed_width: -1,
+    });
+  }
+
+  _reloadSavedWindows(settings) {
+    this._savedStore.remove_all();
+    let raw = [];
+    try {
+      raw = JSON.parse(settings.get_string(Common.SETTINGS_KEY_SAVED_WINDOWS) || "[]");
+    } catch (_e) {
+      raw = [];
+    }
+    if (!Array.isArray(raw)) return;
+
+    raw.forEach((entry, rawIndex) => {
+      const props = entry?.props;
+      if (!props?.wm_class) return;
+      const placement = formatPlacement(props);
+      this._savedStore.append(new SavedWindowItem({
+        rawIndex,
+        entry,
+        wsh: props.wm_class,
+        title: props.title || "",
+        occupied: Boolean(entry.occupied),
+        placement,
+        searchText: `${props.wm_class} ${props.title || ""} ${placement}`.toLowerCase(),
+      }));
+    });
+  }
+
+  _deleteSavedWindowIndex(settings, rawIndex) {
+    try {
+      const raw = JSON.parse(settings.get_string(Common.SETTINGS_KEY_SAVED_WINDOWS) || "[]");
+      if (!Array.isArray(raw) || rawIndex < 0 || rawIndex >= raw.length) return;
+      raw.splice(rawIndex, 1);
+      settings.set_string(Common.SETTINGS_KEY_SAVED_WINDOWS, JSON.stringify(raw));
+    } catch (_e) {}
+  }
+
+  _deleteNonOccupiedWindows(settings) {
+    const doCleanup = () => {
+      try {
+        let data = JSON.parse(settings.get_string(Common.SETTINGS_KEY_SAVED_WINDOWS) || "[]");
+        if (Array.isArray(data)) {
+          data = data.filter((sw) => sw.occupied);
+        } else {
+          Common.deleteNonOccupiedWindows(data);
         }
+        settings.set_string(Common.SETTINGS_KEY_SAVED_WINDOWS, JSON.stringify(data));
+      } catch (_e) {}
+    };
+
+    const dbus = createDbusProxy();
+    dbus.RefreshFromCurrentActorsRemote((_res, err) => {
+      if (err) {
+        doCleanup();
+        return;
+      }
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+        doCleanup();
+        return GLib.SOURCE_REMOVE;
+      });
+    });
+  }
+
+  _attachOverrideDropTarget(widget, settings) {
+    const dropTarget = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE);
+    dropTarget.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
+    widget.add_controller(dropTarget);
+    widget._dropTarget = dropTarget;
+    if (!widget._signals) widget._signals = [];
+  }
+
+  _bindOverrideDropTarget(widget, settings, d) {
+    if (!widget._dropTarget) return;
+    const clearHighlight = () => getRowWidget(widget)?.remove_css_class("sam-drop-target");
+    widget._signals.push([
+      widget._dropTarget,
+      widget._dropTarget.connect("enter", () => {
+        getRowWidget(widget)?.add_css_class("sam-drop-target");
+        return Gdk.DragAction.MOVE;
+      }),
+    ]);
+    widget._signals.push([
+      widget._dropTarget,
+      widget._dropTarget.connect("leave", () => clearHighlight()),
+    ]);
+    widget._signals.push([
+      widget._dropTarget,
+      widget._dropTarget.connect("drop", (_target, value) => {
+        clearHighlight();
+        return this._handleRuleDrop(settings, value, d.wsh, d.ruleIndex);
+      }),
+    ]);
+  }
+
+  _makeOverrideTextColumn(title, fixedWidth, expand, getter, settings) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect("setup", (_f, item) => {
+      const label = new Gtk.Label({
+        halign: Gtk.Align.START,
+        ellipsize: Pango.EllipsizeMode.END,
+        hexpand: true,
+        vexpand: true,
+      });
+      this._attachOverrideDropTarget(label, settings);
+      item.set_child(label);
+    });
+    factory.connect("bind", (_f, item) => {
+      const label = item.get_child();
+      disconnectCellSignals(label);
+      const d = item.get_item().data;
+      const text = getter(d) || "";
+      label.set_label(text);
+      label.set_tooltip_text(text);
+      this._bindOverrideDropTarget(label, settings, d);
+    });
+    factory.connect("unbind", (_f, item) => disconnectCellSignals(item.get_child()));
+    return new Gtk.ColumnViewColumn({
+      title,
+      factory,
+      resizable: true,
+      expand,
+      fixed_width: fixedWidth,
+    });
+  }
+
+  _setupOverridesPage(builder, settings, window) {
+    const addAppBtn = builder.get_object("overrides-add-application-button");
+    const addWinBtn = builder.get_object("overrides-add-window-button");
+    const addManualBtn = builder.get_object("overrides-add-manual-button");
+    const testScoreBtn = builder.get_object("overrides-test-score-button");
+    const scrolled = builder.get_object("overrides-scrolled");
+
+    addAppBtn.connect("clicked", () => {
+      const dialog = new ApplicationChooserDialog({ transient_for: window.get_root() });
+      dialog.connect("response", (_src, appId) => {
+        if (!appId) return;
+        const wsh = appId.endsWith(".desktop") ? appId.slice(0, -".desktop".length) : appId;
+        const thr = settings.get_double(Common.SETTINGS_KEY_MATCH_THRESHOLD);
+        this._addOverride(settings, wsh, { action: "IGNORE", threshold: thr }, false);
       });
       dialog.present();
     });
 
-    const overrides_add_window_widget = builder.get_object(
-      "overrides-add-window-button",
-    );
-    overrides_add_window_widget.connect("clicked", () => {
-      const dialog = new WindowChooserDialog({
-        transient_for: window.get_root(),
-      });
-      dialog.connect("response", (_source, wsh, title) => {
+    addWinBtn.connect("clicked", () => {
+      const dialog = new WindowChooserDialog({ transient_for: window.get_root() });
+      dialog.connect("response", (_src, wsh, title) => {
         if (wsh && title) {
-          const overrides = Common.parseOverrides(
-            settings.get_string(Common.SETTINGS_KEY_OVERRIDES),
-          );
-          if (!overrides[wsh]) {
-            overrides[wsh] = [];
-          }
-          overrides[wsh].unshift({
-            title,
-            action: "IGNORE",
-          });
-          GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            settings.set_string(
-              Common.SETTINGS_KEY_OVERRIDES,
-              JSON.stringify(overrides),
-            );
-            return GLib.SOURCE_REMOVE;
-          });
+          this._addOverride(settings, wsh, { title, action: "IGNORE" }, true);
         }
       });
       dialog.present();
     });
-    loadOverridesSetting(
-      settings,
-      overrides_list_widget,
-      overrides_list_objects,
-      this._signalHandlers,
-    );
+
+    addManualBtn.connect("clicked", () => {
+      const dialog = new RuleEditorDialog({ transient_for: window.get_root() });
+      dialog.connect("saved", (_src, wsh, ruleJson) => {
+        const rule = JSON.parse(ruleJson);
+        this._addOverride(settings, wsh, rule, Boolean(rule.title));
+      });
+      dialog.present();
+    });
+
+    testScoreBtn.connect("clicked", () => {
+      const dialog = new TitleScoreTestDialog({
+        transient_for: window.get_root(),
+        settings,
+      });
+      dialog.present();
+    });
+
+    this._overridesStore = new Gio.ListStore({ item_type: OverrideRuleItem.$gtype });
+    const selection = new Gtk.NoSelection({ model: this._overridesStore });
+    const columnView = new Gtk.ColumnView({
+      model: selection,
+      show_column_separators: true,
+      show_row_separators: true,
+      hexpand: true,
+      vexpand: true,
+    });
+
+    columnView.append_column(this._makeOrderColumn(settings));
+    columnView.append_column(this._makeOverrideTextColumn("Application", 160, false, (d) => d.wsh, settings));
+    columnView.append_column(this._makeOverrideTextColumn("Title / Pattern", -1, true, (d) => d.patternLabel, settings));
+    columnView.append_column(this._makeOverrideTextColumn("Match", -1, false, (d) => d.matchLabel, settings));
+    columnView.append_column(this._makeThresholdColumn(settings));
+    columnView.append_column(this._makeActionColumn(settings));
+    columnView.append_column(this._makeOverrideTextColumn("Options", 120, false, (d) => d.optionsSummary, settings));
+    columnView.append_column(this._makeOverrideControlsColumn(settings, window));
+
+    scrolled.set_child(columnView);
+
+    this._reloadOverrides(settings);
     this._signalHandlers.overrides = settings.connect(
-      "changed::" + Common.SETTINGS_KEY_OVERRIDES,
-      () => {
-        loadOverridesSetting(
-          settings,
-          overrides_list_widget,
-          overrides_list_objects,
-          this._signalHandlers,
-        );
-      },
+      `changed::${Common.SETTINGS_KEY_OVERRIDES}`,
+      () => this._reloadOverrides(settings),
     );
+  }
+
+  _makeOrderColumn(settings) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect("setup", (_f, item) => {
+      const box = new Gtk.Box({
+        halign: Gtk.Align.FILL,
+        valign: Gtk.Align.FILL,
+        hexpand: true,
+        vexpand: true,
+      });
+      box.set_cursor_from_name("grab");
+      const handle = new Gtk.Image({
+        icon_name: "list-drag-handle-symbolic",
+        halign: Gtk.Align.CENTER,
+        valign: Gtk.Align.CENTER,
+        hexpand: true,
+        vexpand: true,
+        tooltip_text: "Drag to reorder rules or applications",
+      });
+      const dragSource = new Gtk.DragSource({ actions: Gdk.DragAction.MOVE });
+      dragSource.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
+      box.add_controller(dragSource);
+      this._attachOverrideDropTarget(box, settings);
+
+      box.append(handle);
+      box._dragSource = dragSource;
+      box._signals = [];
+      item.set_child(box);
+    });
+    factory.connect("bind", (_f, item) => {
+      const box = item.get_child();
+      disconnectCellSignals(box);
+      const d = item.get_item().data;
+
+      box._signals.push([
+        box._dragSource,
+        box._dragSource.connect("prepare", () => {
+          return makeStringContentProvider(`${d.wsh}\n${d.ruleIndex}`);
+        }),
+      ]);
+      box._signals.push([
+        box._dragSource,
+        box._dragSource.connect("drag-begin", (src) => {
+          const row = getRowWidget(box);
+          src.set_icon(Gtk.WidgetPaintable.new(row), 16, 16);
+        }),
+      ]);
+      this._bindOverrideDropTarget(box, settings, d);
+    });
+    factory.connect("unbind", (_f, item) => disconnectCellSignals(item.get_child()));
+
+    return new Gtk.ColumnViewColumn({
+      title: "",
+      factory,
+      resizable: false,
+      fixed_width: 40,
+    });
+  }
+
+  _makeThresholdColumn(settings) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect("setup", (_f, item) => {
+      const spin = new Gtk.SpinButton({
+        adjustment: new Gtk.Adjustment({
+          lower: 0, upper: 1, step_increment: 0.05, page_increment: 0.1,
+        }),
+        digits: 2,
+        numeric: true,
+      });
+      this._attachOverrideDropTarget(spin, settings);
+      item.set_child(spin);
+    });
+    factory.connect("bind", (_f, item) => {
+      const spin = item.get_child();
+      disconnectCellSignals(spin);
+      const d = item.get_item().data;
+      spin.set_value(d.rule.threshold ?? 0);
+      this._bindOverrideDropTarget(spin, settings, d);
+      spin._signals.push([
+        spin,
+        spin.connect("value-changed", (s) => {
+          const val = s.get_value();
+          const thr = val <= 0.01 ? undefined : Math.round(val * 100) / 100;
+          this._mutateOverrideRule(settings, d.wsh, d.ruleIndex, (r) => {
+            if (thr === undefined) delete r.threshold;
+            else r.threshold = thr;
+          }, true);
+        }),
+      ]);
+    });
+    factory.connect("unbind", (_f, item) => disconnectCellSignals(item.get_child()));
+
+    return new Gtk.ColumnViewColumn({
+      title: "Threshold",
+      factory,
+      resizable: true,
+      fixed_width: -1,
+    });
+  }
+
+  _makeActionColumn(settings) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect("setup", (_f, item) => {
+      const combo = new Gtk.ComboBoxText();
+      combo.append("IGNORE", "IGNORE");
+      combo.append("RESTORE", "RESTORE");
+      combo.append("DEFAULT", "DEFAULT");
+      this._attachOverrideDropTarget(combo, settings);
+      item.set_child(combo);
+    });
+    factory.connect("bind", (_f, item) => {
+      const combo = item.get_child();
+      disconnectCellSignals(combo);
+      const d = item.get_item().data;
+      combo.set_active_id(Common.getActionId(d.rule.action));
+      this._bindOverrideDropTarget(combo, settings, d);
+      combo._signals.push([
+        combo,
+        combo.connect("changed", (c) => {
+          const id = c.get_active_id();
+          this._mutateOverrideRule(settings, d.wsh, d.ruleIndex, (r) => {
+            if (id === "IGNORE" || id === "RESTORE") r.action = id;
+            else delete r.action;
+          }, true);
+        }),
+      ]);
+    });
+    factory.connect("unbind", (_f, item) => disconnectCellSignals(item.get_child()));
+
+    return new Gtk.ColumnViewColumn({
+      title: "Action",
+      factory,
+      resizable: true,
+      fixed_width: -1,
+    });
+  }
+
+  _makeOverrideControlsColumn(settings, window) {
+    const factory = new Gtk.SignalListItemFactory();
+    factory.connect("setup", (_f, item) => {
+      const box = new Gtk.Box({ spacing: 4, valign: Gtk.Align.CENTER });
+      const editBtn = new Gtk.Button({
+        icon_name: "document-edit-symbolic",
+        tooltip_text: "Edit override rule",
+      });
+      const delBtn = new Gtk.Button({
+        icon_name: "user-trash-symbolic",
+        tooltip_text: "Delete override rule",
+      });
+      box.append(editBtn);
+      box.append(delBtn);
+      box._editBtn = editBtn;
+      box._delBtn = delBtn;
+      this._attachOverrideDropTarget(box, settings);
+      item.set_child(box);
+    });
+    factory.connect("bind", (_f, item) => {
+      const box = item.get_child();
+      disconnectCellSignals(box);
+      const d = item.get_item().data;
+      this._bindOverrideDropTarget(box, settings, d);
+
+      box._signals.push([
+        box._editBtn,
+        box._editBtn.connect("clicked", () => {
+          const dialog = new RuleEditorDialog({
+            transient_for: window.get_root(),
+            appClass: d.wsh,
+            rule: d.rule,
+            lockApp: true,
+          });
+          dialog.connect("saved", (_src, wsh, ruleJson) => {
+            this._replaceOverrideRule(settings, wsh, d.ruleIndex, JSON.parse(ruleJson));
+          });
+          dialog.present();
+        }),
+      ]);
+      box._signals.push([
+        box._delBtn,
+        box._delBtn.connect("clicked", () => {
+          this._deleteOverrideRule(settings, d.wsh, d.ruleIndex);
+        }),
+      ]);
+    });
+    factory.connect("unbind", (_f, item) => disconnectCellSignals(item.get_child()));
+
+    return new Gtk.ColumnViewColumn({
+      title: "Controls",
+      factory,
+      resizable: false,
+      fixed_width: -1,
+    });
+  }
+
+  _reloadOverrides(settings) {
+    this._overridesStore.remove_all();
+    const overrides = Common.parseOverrides(
+      settings.get_string(Common.SETTINGS_KEY_OVERRIDES),
+    );
+    Object.keys(overrides).forEach((wsh) => {
+      const rules = overrides[wsh];
+      rules.forEach((rule, ruleIndex) => {
+        const pattern = rule.title_regex || rule.title || "";
+        const matchLabel = rule.title_regex || (rule.match_type === "regex" && pattern)
+          ? "Regex"
+          : pattern
+            ? "Exact"
+            : "Any";
+        this._overridesStore.append(new OverrideRuleItem({
+          wsh,
+          ruleIndex,
+          groupCount: rules.length,
+          rule,
+          patternLabel: pattern || "ANY",
+          matchLabel,
+          optionsSummary: Common.formatOverrideOptionsSummary(rule),
+        }));
+      });
+    });
+  }
+
+  _saveOverrides(settings, overrides, suppressReload = false) {
+    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+      if (suppressReload && this._signalHandlers.overrides) {
+        settings.block_signal_handler(this._signalHandlers.overrides);
+      }
+      settings.set_string(Common.SETTINGS_KEY_OVERRIDES, JSON.stringify(overrides));
+      if (suppressReload && this._signalHandlers.overrides) {
+        settings.unblock_signal_handler(this._signalHandlers.overrides);
+      }
+      return GLib.SOURCE_REMOVE;
+    });
+  }
+
+  _addOverride(settings, wsh, rule, prepend) {
+    const overrides = Common.parseOverrides(settings.get_string(Common.SETTINGS_KEY_OVERRIDES));
+    if (!overrides[wsh]) overrides[wsh] = [];
+    if (prepend) overrides[wsh].unshift(rule);
+    else overrides[wsh].push(rule);
+    this._saveOverrides(settings, overrides, false);
+  }
+
+  _mutateOverrideRule(settings, wsh, ruleIndex, mutator, suppressReload) {
+    const overrides = Common.parseOverrides(settings.get_string(Common.SETTINGS_KEY_OVERRIDES));
+    if (!overrides[wsh]?.[ruleIndex]) return;
+    mutator(overrides[wsh][ruleIndex]);
+    this._saveOverrides(settings, overrides, suppressReload);
+  }
+
+  _replaceOverrideRule(settings, wsh, ruleIndex, newRule) {
+    const overrides = Common.parseOverrides(settings.get_string(Common.SETTINGS_KEY_OVERRIDES));
+    if (!overrides[wsh]?.[ruleIndex]) return;
+    overrides[wsh][ruleIndex] = newRule;
+    this._saveOverrides(settings, overrides, false);
+  }
+
+  _deleteOverrideRule(settings, wsh, ruleIndex) {
+    const overrides = Common.parseOverrides(settings.get_string(Common.SETTINGS_KEY_OVERRIDES));
+    if (!overrides[wsh]) return;
+    overrides[wsh].splice(ruleIndex, 1);
+    if (overrides[wsh].length === 0) delete overrides[wsh];
+    this._saveOverrides(settings, overrides, false);
+  }
+
+  _reorderOverride(settings, wsh, fromIndex, toIndex) {
+    const overrides = Common.parseOverrides(settings.get_string(Common.SETTINGS_KEY_OVERRIDES));
+    if (!Common.reorderOverrideRule(overrides, wsh, fromIndex, toIndex)) return;
+    this._saveOverrides(settings, overrides, false);
+  }
+
+  _handleRuleDrop(settings, value, targetWsh, targetIndex) {
+    if (typeof value !== "string") return false;
+    const parts = value.split("\n");
+    if (parts.length !== 2) return false;
+    const [srcWsh, idxStr] = parts;
+    const srcIndex = parseInt(idxStr, 10);
+    if (Number.isNaN(srcIndex)) return false;
+
+    const overrides = Common.parseOverrides(settings.get_string(Common.SETTINGS_KEY_OVERRIDES));
+    if (srcWsh === targetWsh) {
+      if (srcIndex === targetIndex) return false;
+      if (!Common.reorderOverrideRule(overrides, srcWsh, srcIndex, targetIndex)) return false;
+      this._saveOverrides(settings, overrides, false);
+      return true;
+    }
+
+    const reordered = Common.reorderOverrideApp(overrides, srcWsh, targetWsh);
+    if (!reordered) return false;
+    this._saveOverrides(settings, reordered, false);
+    return true;
   }
 
   get uiFile() {
     return `${this.path}/ui/prefs-gtk4.ui`;
   }
-}
-
-function loadOverridesSetting(settings, list_widget, list_objects, signalHandlers) {
-  const overrides = Common.parseOverrides(
-    settings.get_string(Common.SETTINGS_KEY_OVERRIDES)
-  );
-
-  // The first row is the static 'Add' button, so we skip it when clearing.
-  let current_row = list_widget.get_first_child();
-  if (current_row) {
-    current_row = current_row.get_next_sibling();
-  }
-
-  while (current_row !== null) {
-    const prev_row = current_row;
-    current_row = current_row.get_next_sibling();
-
-    // Disconnect signals for all children (array of [widget, signalId] pairs)
-    const connections = list_objects.shift();
-    if (connections) {
-      disconnectSignals(connections);
-    }
-    list_widget.remove(prev_row);
-  }
-
-  Object.keys(overrides).forEach((wsh) => {
-    const header_templates = new TemplatesBox();
-    const header = header_templates._section_header_label;
-    header.unparent();
-    header.set_label(wsh);
-    list_widget.append(header);
-    list_objects.push(null);
-
-    const wshos = overrides[wsh];
-    wshos.forEach((o, oi) => {
-      const row_templates = new TemplatesBox();
-      const row = row_templates._override_template_listboxrow;
-      row.unparent();
-
-      const label_widget = row_templates._override_label;
-      label_widget.set_label(o.title ? o.title : "ANY");
-
-      const threshold_widget = row_templates._override_threshold_spin;
-      if (o.threshold !== undefined) threshold_widget.set_value(o.threshold);
-
-      const action_widget = row_templates._override_action_combo;
-      action_widget.set_active_id(Common.getActionId(o.action));
-
-      const delete_widget = row_templates._override_delete_button;
-
-      // Helper to save overrides with signal blocking
-      const saveOverrides = (block = true) => {
-        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-          if (block && signalHandlers.overrides) {
-            settings.block_signal_handler(signalHandlers.overrides);
-          }
-          settings.set_string(Common.SETTINGS_KEY_OVERRIDES, JSON.stringify(overrides));
-          if (block && signalHandlers.overrides) {
-            settings.unblock_signal_handler(signalHandlers.overrides);
-          }
-          return GLib.SOURCE_REMOVE;
-        });
-      };
-
-      const threshold_signal = threshold_widget.connect("value-changed", (spin) => {
-        const value = spin.get_value();
-        wshos[oi].threshold = value <= 0.01 ? undefined : Math.round(value * 100) / 100;
-        saveOverrides();
-      });
-
-      const action_signal = action_widget.connect("changed", (combo) => {
-        const actionId = combo.get_active_id();
-        wshos[oi].action = actionId === "IGNORE" ? "IGNORE"
-          : actionId === "RESTORE" ? "RESTORE"
-          : undefined;
-        saveOverrides();
-      });
-
-      const delete_signal = delete_widget.connect("clicked", () => {
-        wshos.splice(oi, 1);
-        if (wshos.length < 1) delete overrides[wsh];
-        saveOverrides(false);
-      });
-
-      list_widget.append(row);
-
-      // Store as array of [widget, signalId] pairs for easy cleanup
-      list_objects.push([
-        [threshold_widget, threshold_signal],
-        [action_widget, action_signal],
-        [delete_widget, delete_signal],
-      ]);
-    });
-  });
-}
-
-function deleteNonOccupiedWindows(extension) {
-  const settings = extension.getSettings();
-
-  const doCleanup = () => {
-    let saved_windows_data = JSON.parse(
-      settings.get_string(Common.SETTINGS_KEY_SAVED_WINDOWS) || "[]",
-    );
-
-    if (Array.isArray(saved_windows_data)) {
-      saved_windows_data = saved_windows_data.filter((sw_obj) => sw_obj.occupied);
-    } else {
-      Common.deleteNonOccupiedWindows(saved_windows_data);
-    }
-
-    settings.set_string(
-      Common.SETTINGS_KEY_SAVED_WINDOWS,
-      JSON.stringify(saved_windows_data),
-    );
-  };
-
-  // Use the D-Bus service to refresh occupied status first
-  const dbus = new SmartAutoMoveProxy(
-    Gio.DBus.session,
-    Common.DBUS_NAME,
-    Common.DBUS_PATH,
-  );
-
-  dbus.RefreshFromCurrentActorsRemote((_result, err) => {
-    if (err) {
-      debug("prefs", `RefreshFromCurrentActors error: ${err}`, true);
-      doCleanup();
-      return;
-    }
-
-    // Wait for the state to be updated, then filter
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-      doCleanup();
-      return GLib.SOURCE_REMOVE;
-    });
-  });
-}
-
-function loadSavedWindowsSetting(extension, list_widget, list_objects) {
-  const settings = extension.getSettings();
-
-  const saved_windows_data = JSON.parse(
-    settings.get_string(Common.SETTINGS_KEY_SAVED_WINDOWS) || "[]",
-  );
-
-  // Convert new array format to the old object-of-arrays format for the UI
-  const saved_windows = {};
-  if (Array.isArray(saved_windows_data)) {
-    saved_windows_data.forEach((sw_obj) => {
-      const props = sw_obj.props;
-      if (!props || !props.wm_class) return;
-      const wsh = props.wm_class;
-      if (!saved_windows[wsh]) {
-        saved_windows[wsh] = [];
-      }
-      saved_windows[wsh].push({ ...props, occupied: sw_obj.occupied });
-    });
-  } else {
-    Object.assign(saved_windows, saved_windows_data);
-  }
-
-  // Clear existing rows and disconnect signals
-  let current_row = list_widget.get_first_child();
-  while (current_row !== null) {
-    const prev_row = current_row;
-    current_row = current_row.get_next_sibling();
-
-    const connections = list_objects.shift();
-    if (connections) {
-      disconnectSignals(connections);
-    }
-    list_widget.remove(prev_row);
-  }
-
-  Object.keys(saved_windows).forEach((wsh) => {
-    const sws = saved_windows[wsh];
-    sws.forEach((sw, swi) => {
-      const row_templates = new TemplatesBox();
-      const row = row_templates._saved_window_template_listboxrow;
-      row.unparent();
-
-      const label_widget = row_templates._saved_window_label;
-      const label_text = `${wsh} - ${sw.title}`;
-      label_widget.set_label(label_text);
-      row.searchable_text = label_text.toLowerCase();
-
-      const label_attrs = Pango.AttrList.new();
-      if (!sw.occupied) {
-        label_attrs.insert(Pango.attr_strikethrough_new(true));
-      }
-      label_widget.set_attributes(label_attrs);
-
-      const delete_widget = row_templates._saved_window_delete_button;
-      const ignore_widget = row_templates._saved_window_ignore_button;
-      const ignore_any_widget = row_templates._saved_window_ignore_any_button;
-
-      const delete_signal = delete_widget.connect("clicked", () => {
-        sws.splice(swi, 1);
-        if (sws.length < 1) delete saved_windows[wsh];
-        settings.set_string(
-          Common.SETTINGS_KEY_SAVED_WINDOWS,
-          JSON.stringify(saved_windows),
-        );
-      });
-
-      const ignore_signal = ignore_widget.connect("clicked", () => {
-        const overrides = Common.parseOverrides(
-          settings.get_string(Common.SETTINGS_KEY_OVERRIDES),
-        );
-        Common.ignoreSavedWindow(saved_windows, overrides, wsh, swi, 0, false);
-        settings.set_string(Common.SETTINGS_KEY_OVERRIDES, JSON.stringify(overrides));
-      });
-
-      const ignore_any_signal = ignore_any_widget.connect("clicked", () => {
-        const overrides = Common.parseOverrides(
-          settings.get_string(Common.SETTINGS_KEY_OVERRIDES),
-        );
-        const threshold = settings.get_double(Common.SETTINGS_KEY_MATCH_THRESHOLD);
-        Common.ignoreSavedWindow(saved_windows, overrides, wsh, swi, threshold, true);
-        settings.set_string(Common.SETTINGS_KEY_OVERRIDES, JSON.stringify(overrides));
-      });
-
-      list_widget.append(row);
-
-      // Store as array of [widget, signalId] pairs for easy cleanup
-      list_objects.push([
-        [delete_widget, delete_signal],
-        [ignore_widget, ignore_signal],
-        [ignore_any_widget, ignore_any_signal],
-      ]);
-    });
-  });
 }

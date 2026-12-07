@@ -99,5 +99,10 @@
       <summary>Ignore monitor</summary>
       <description>Do not restore windows' monitor.</description>
     </key>
+    <key name="show-indicator" type="b">
+      <default>false</default>
+      <summary>Show Top Bar Indicator</summary>
+      <description>Show a quick-access icon in the GNOME Shell top bar.</description>
+    </key>
   </schema>
 </schemalist>

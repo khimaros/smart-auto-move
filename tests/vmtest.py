@@ -16,10 +16,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Optional, Any
 
-import gi
-gi.require_version('Gio', '2.0')
-from gi.repository import Gio, GLib
-
 
 class TilePosition(Enum):
     """Window tiling positions."""
@@ -146,17 +142,12 @@ def _gdbus_call(method: str, *args) -> str:
 
 
 def _parse_gdbus_string(output: str) -> str:
-    """Parse a string result from gdbus call like ('json...',) """
-    # gdbus returns tuples like ('{"key": "value"}',)
-    # Handle escaped quotes and newlines
+    """Parse a string result from gdbus call like ('json...',)."""
     match = re.search(r"\('(.*)'\s*,?\s*\)$", output, re.DOTALL)
     if match:
         result = match.group(1)
-        # Unescape
-        result = result.replace("\'", "'")
-        result = result.replace("\n", "\n")
-        result = result.replace("\\", "\\")
-        return result
+        escapes = {"\\'": "'", "\\n": "\n", "\\t": "\t", "\\r": "\r", "\\\\": "\\"}
+        return re.sub(r"\\(['ntr\\])", lambda m: escapes.get(m.group(0), m.group(0)), result)
     return output
 
 
@@ -315,6 +306,9 @@ class WindowDetails:
     monitor: int
     maximized: int
     fullscreen: bool
+    above: bool = False
+    minimized: bool = False
+    on_all_workspaces: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], winid: int = 0) -> 'WindowDetails':
@@ -332,6 +326,9 @@ class WindowDetails:
             monitor=data.get('monitor', 0),
             maximized=data.get('maximized', 0),
             fullscreen=data.get('fullscreen', False),
+            above=data.get('above', False),
+            minimized=data.get('minimized', False),
+            on_all_workspaces=data.get('on_all_workspaces', False),
         )
 
 
@@ -392,6 +389,10 @@ class WindowControlClient:
     def set_fullscreen(self, winid: int, state: bool):
         """Set window fullscreen state."""
         _gdbus_call("SetFullscreen", winid, "true" if state else "false")
+
+    def set_above(self, winid: int, state: bool):
+        """Set window always-on-top (above) state."""
+        _gdbus_call("SetAbove", winid, "true" if state else "false")
 
     def tile(self, winid: int, mode: int, monitor: int):
         """Tile window. mode: 0=none, 1=left, 2=right. monitor: -1 for current."""
@@ -673,6 +674,23 @@ class ExtensionState:
         """Enable or disable debug logging."""
         _dconf_write("debug-logging", "true" if enable else "false")
 
+    def set_bool_setting(self, key: str, value: bool):
+        """Write a boolean setting under the extension dconf tree."""
+        _dconf_write(key, "true" if value else "false")
+
+    def get_bool_setting(self, key: str, default: bool = False) -> bool:
+        """Read a boolean setting under the extension dconf tree."""
+        val = _dconf_read(key)
+        if val == "true":
+            return True
+        if val == "false":
+            return False
+        return default
+
+    def set_int_setting(self, key: str, value: int):
+        """Write an integer setting under the extension dconf tree."""
+        _dconf_write(key, str(int(value)))
+
     def disable_extension(self, uuid: str = "smart-auto-move@khimaros.com"):
         """Disable the extension and wait for its D-Bus interface to go away."""
         _run_cmd(["gnome-extensions", "disable", uuid], check=False)
@@ -688,16 +706,25 @@ class ExtensionState:
                 return True
         result = poll_until(check, timeout=timeout, poll=0.25)
         if not result:
-            raise RuntimeError(f"extension D-Bus still responding after {timeout}s")
+            raise HarnessError(f"extension D-Bus still responding after {timeout}s")
 
     def enable_extension(self, uuid: str = "smart-auto-move@khimaros.com"):
-        """Enable the extension and wait for its D-Bus interface to be ready."""
-        _run_cmd(["gnome-extensions", "enable", uuid])
-        self.wait_for_ready()
+        """Enable the extension and wait for its D-Bus interface to be ready.
 
-    # generous timeout: gnome-shell can be slow to export the extension's
-    # D-Bus interface right after monitor-heavy tests reconfigure displays
-    def wait_for_ready(self, timeout: float = 30.0):
+        Retries once on a transient enable miss (e.g. under suite load after
+        monitor churn) and raises HarnessError if the extension still fails to
+        come up, so harness/shell stalls never masquerade as code regressions.
+        """
+        _run_cmd(["gnome-extensions", "enable", uuid])
+        try:
+            self.wait_for_ready(timeout=12.0)
+        except HarnessError:
+            _run_cmd(["gnome-extensions", "disable", uuid], check=False)
+            time.sleep(0.5)
+            _run_cmd(["gnome-extensions", "enable", uuid])
+            self.wait_for_ready(timeout=20.0)
+
+    def wait_for_ready(self, timeout: float = 15.0):
         """Poll until the extension's D-Bus interface responds."""
         def check():
             try:
@@ -707,7 +734,7 @@ class ExtensionState:
                 return False
         result = poll_until(check, timeout=timeout, poll=0.25)
         if not result:
-            raise RuntimeError(f"extension D-Bus not ready after {timeout}s")
+            raise HarnessError(f"extension D-Bus not ready after {timeout}s")
 
     def reload_extension(self, uuid: str = "smart-auto-move@khimaros.com"):
         """Reload the extension to reset internal state."""
@@ -719,16 +746,37 @@ class ExtensionState:
         _run_cmd(["dconf", "reset", "-f", "/org/gnome/shell/extensions/smart-auto-move/"])
 
 
+_windowbot_procs: Dict[int, subprocess.Popen] = {}
+
+
+def set_workspace_mode(dynamic: bool, num_workspaces: int = 4):
+    """Configure GNOME Shell workspace mode (static vs dynamic)."""
+    _run_cmd([
+        "gsettings", "set", "org.gnome.mutter", "dynamic-workspaces",
+        "true" if dynamic else "false",
+    ])
+    if not dynamic:
+        _run_cmd([
+            "gsettings", "set", "org.gnome.desktop.wm.preferences",
+            "num-workspaces", str(int(num_workspaces)),
+        ])
+
+
+def wait_for_monitor_count(count: int, timeout: float = 10.0):
+    """Wait until GNOME reports the expected logical monitor count."""
+    def check():
+        monitors = get_all_monitor_details(refresh=True)
+        return len(monitors) == count
+
+    if not poll_until(check, timeout=timeout, poll=0.25):
+        monitors = get_all_monitor_details(refresh=True)
+        raise HarnessError(
+            f"timeout waiting for monitor count {count} (current: {len(monitors)})"
+        )
+
+
 def start_windowbot(config_path: str = None, verbose: bool = True) -> int:
-    """Start windowbot and return its PID.
-
-    Args:
-        config_path: Full path to config file, or just filename (looked up in testdata)
-        verbose: Enable verbose output
-
-    Returns:
-        Process ID of the started windowbot
-    """
+    """Start windowbot and return its PID."""
     if config_path is None:
         config_path = f"{WINDOWBOT_TESTDATA}/single.conf"
     elif not config_path.startswith("/"):
@@ -739,17 +787,24 @@ def start_windowbot(config_path: str = None, verbose: bool = True) -> int:
         cmd.append("-v")
     cmd.append(config_path)
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _windowbot_procs[proc.pid] = proc
     return proc.pid
 
 
 def kill_windowbot(pid: int, wait_time: float = 1.0):
-    """Kill a windowbot process by PID.
-
-    Args:
-        pid: Process ID to kill
-        wait_time: Time to wait after sending SIGTERM
-    """
+    """Terminate and reap a windowbot process by PID."""
+    proc = _windowbot_procs.pop(pid, None)
+    if proc is not None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        time.sleep(wait_time)
+        return
     try:
         os.kill(pid, signal.SIGTERM)
         time.sleep(wait_time)

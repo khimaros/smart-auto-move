@@ -4,6 +4,7 @@ import { Extension } from "resource:///org/gnome/shell/extensions/extension.js";
 import Gio from "gi://Gio";
 import { WindowManager } from "./lib/window-manager.js";
 import { createGSettingsStorage } from "./lib/state-session.js";
+import { addPanelIndicator } from "./lib/indicator.js";
 import { debug, setDebugEnabled } from "./lib/utils.js";
 import {
   DBUS_NAME,
@@ -47,6 +48,11 @@ const SETTING_HANDLERS = {
   "ignore-position": { type: "boolean", field: "_ignorePosition" },
   "ignore-workspace": { type: "boolean", field: "_ignoreWorkspace" },
   "ignore-monitor": { type: "boolean", field: "_ignoreMonitor" },
+  "show-indicator": {
+    type: "boolean",
+    field: "_showIndicator",
+    apply: (value, ext) => ext._syncIndicator(value),
+  },
   "sync-mode": {
     type: "enum",
     field: "_syncMode",
@@ -126,6 +132,7 @@ export default class SmartAutoMove extends Extension {
 
     this._helper.enable();
     this._cleanupStaleEntries();
+    this._syncIndicator(this._showIndicator);
 
     this._settingsId = this._settings.connect("changed", (settings, key) => {
       this._handleSettingChanged(key);
@@ -168,6 +175,11 @@ export default class SmartAutoMove extends Extension {
   disable() {
     debug("extension", "SmartAutoMove extension disabled");
 
+    if (this._indicator) {
+      this._indicator.destroy();
+      this._indicator = null;
+    }
+
     if (this._settingsId) {
       this._settings.disconnect(this._settingsId);
       this._settingsId = null;
@@ -189,6 +201,15 @@ export default class SmartAutoMove extends Extension {
     this._dbusImpl = null;
     this._settings = null;
     this._lastSavedWindows = null;
+  }
+
+  _syncIndicator(enabled) {
+    if (enabled && !this._indicator) {
+      this._indicator = addPanelIndicator(this, this._settings);
+    } else if (!enabled && this._indicator) {
+      this._indicator.destroy();
+      this._indicator = null;
+    }
   }
 
   _migrateSettingsIfNeeded() {

@@ -6,15 +6,18 @@ has already settled.
 
 ## components
 
-- `extension.js` — settings glue, D-Bus service, migration; owns a WindowManager
-- `lib/window-manager.js` — composes the monitor, session, and executor for gnome-shell
-- `lib/gnome-shell.js` — ShellWindowMonitor (mutter signals to normalized events),
-  ShellWindowExecutor (operations to mutter calls), monitor/connector helpers
-- `lib/state-session.js` — StateSession (lifecycle + pluggable persistence),
-  OperationHandler (executes operations, defers around workspace moves)
-- `lib/state-matcher.js` — WindowStateMatcher: the state machine, identity
-  matching, and operation generation; pure logic, host-testable via gjs
-- `lib/window-state.js` — property lists and window tracking policy helpers
+- `extension.js` -- settings glue, D-Bus service, migration; owns a WindowManager and optional top bar indicator
+- `lib/indicator.js` -- optional PanelMenu.Button top bar indicator (Preferences, Freeze Saves, cleanup)
+- `lib/window-manager.js` -- composes the monitor, session, and executor for gnome-shell
+- `lib/gnome-shell.js` -- ShellWindowMonitor (mutter signals to normalized events),
+  ShellWindowExecutor (operations to mutter calls, including dynamic workspace creation), monitor/connector helpers
+- `lib/state-session.js` -- StateSession (lifecycle + pluggable persistence),
+  OperationHandler (executes operations, defers around workspace moves, respects activate-workspace)
+- `lib/state-matcher.js` -- WindowStateMatcher: the state machine, identity
+  matching (with regex overrides, per-app delays, and Hungarian batch assignment), and operation generation; pure logic, host-testable via gjs
+- `lib/hungarian.js` -- pure Kuhn-Munkres minimum-cost bipartite assignment for multi-window matching
+- `lib/window-state.js` -- property lists and window tracking policy helpers
+- `lib/prefs-dialogs.js` -- GTK4/Adw chooser, manual rule editor, and title score tester dialogs
 
 ## window state machine
 
@@ -78,7 +81,8 @@ identity. operations originate from exactly two sources in this state:
 - monitors-changed relocation (`_handleMonitorsChanged`), which re-applies
   the best available config when displays appear or disappear
 - a user-initiated monitor move (`_handleUserMonitorChange`), which records
-  the connector preference and restores that connector's saved config
+  the connector preference and saves the new manual placement instead of
+  overwriting it with an older saved config for that connector
 
 corollary: a window is only ever demoted from TRACKING to PENDING if it is a
 genuinely new window id; an already-tracked window that has lost its slot
