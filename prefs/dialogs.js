@@ -7,7 +7,7 @@ import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 import Pango from "gi://Pango";
 import * as Common from "../common.js";
-import { debug } from "./utils.js";
+import { debug } from "../lib/utils.js";
 
 const SmartAutoMoveProxy = Gio.DBusProxy.makeProxyWrapper(Common.DBUS_INTERFACE);
 
@@ -23,23 +23,12 @@ export function createDbusProxy() {
  * Base class for searchable list chooser dialogs.
  */
 const BaseChooserDialog = GObject.registerClass(
-  {
-    GTypeName: "SAMBaseChooserDialog",
-    Properties: {
-      "dialog-title": GObject.ParamSpec.string(
-        "dialog-title",
-        "Dialog Title",
-        "The title of the dialog",
-        GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT_ONLY,
-        "",
-      ),
-    },
-  },
+  { GTypeName: "SAMBaseChooserDialog" },
   class BaseChooserDialog extends Adw.Window {
-    _init(props = {}) {
-      super._init({
+    constructor({ dialogTitle = "", ...props } = {}) {
+      super({
         modal: true,
-        title: props.dialogTitle || "",
+        title: dialogTitle,
         width_request: 480,
         height_request: 560,
         destroy_with_parent: true,
@@ -123,8 +112,8 @@ export const ApplicationChooserDialog = GObject.registerClass(
     Signals: { response: { param_types: [GObject.TYPE_STRING] } },
   },
   class ApplicationChooserDialog extends BaseChooserDialog {
-    _init(props = {}) {
-      super._init({ dialogTitle: "Add Application Override", ...props });
+    constructor(props = {}) {
+      super({ dialogTitle: "Add Application Override", ...props });
     }
 
     _loadItems() {
@@ -164,13 +153,13 @@ export const WindowChooserDialog = GObject.registerClass(
     },
   },
   class WindowChooserDialog extends BaseChooserDialog {
-    _init(props = {}) {
-      this._dbus = createDbusProxy();
-      super._init({ dialogTitle: "Choose Open Window", ...props });
+    constructor(props = {}) {
+      super({ dialogTitle: "Choose Open Window", ...props });
     }
 
     _loadItems() {
-      this._dbus.ListWindowsRemote((result, err) => {
+      const dbus = createDbusProxy();
+      dbus.ListWindowsRemote((result, err) => {
         if (err) {
           debug("prefs", `ListWindows error: ${err}`, true);
           return;
@@ -220,8 +209,8 @@ export const RuleEditorDialog = GObject.registerClass(
     },
   },
   class RuleEditorDialog extends Adw.Window {
-    _init({ transient_for, appClass = "", rule = null, lockApp = false } = {}) {
-      super._init({
+    constructor({ transient_for = null, appClass = "", rule = null, lockApp = false } = {}) {
+      super({
         modal: true,
         transient_for,
         title: rule ? `Edit Override (${appClass})` : "Add Manual Override Rule",
@@ -444,8 +433,8 @@ export const RuleEditorDialog = GObject.registerClass(
 export const TitleScoreTestDialog = GObject.registerClass(
   { GTypeName: "SAMTitleScoreTestDialog" },
   class TitleScoreTestDialog extends Adw.Window {
-    _init({ transient_for, settings } = {}) {
-      super._init({
+    constructor({ transient_for = null, settings } = {}) {
+      super({
         modal: true,
         transient_for,
         title: "Test Window Title Score",
@@ -651,9 +640,9 @@ function formatSeenTime(seenMs) {
 export const SavedWindowDetailsDialog = GObject.registerClass(
   { GTypeName: "SAMSavedWindowDetailsDialog" },
   class SavedWindowDetailsDialog extends Adw.Window {
-    _init({ transient_for, entry } = {}) {
+    constructor({ transient_for = null, entry } = {}) {
       const props = entry?.props || {};
-      super._init({
+      super({
         modal: true,
         transient_for,
         title: `Saved Window Details`,

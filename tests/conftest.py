@@ -79,7 +79,7 @@ VERIFIED_FILES = [
     "common.js",
     "migrations.js",
     "lib/indicator.js",
-    "lib/prefs-dialogs.js",
+    "prefs/dialogs.js",
     "lib/window-manager.js",
     "lib/hungarian.js",
     "lib/state-matcher.js",
@@ -232,7 +232,11 @@ def windowbot_process(request):
     processes = []
 
     def _start(config_name: str, timeout: float = 30.0, extra_args: list = None):
-        config_path = f"/srv/window-control/testdata/{config_name}"
+        if os.path.isabs(config_name):
+            config_path = config_name
+        else:
+            local_path = os.path.join(os.path.dirname(__file__), "testdata", config_name)
+            config_path = local_path if os.path.exists(local_path) else f"/srv/window-control/testdata/{config_name}"
         cmd = ["timeout", str(timeout), "python3", "/srv/window-control/windowbot.py", "-v"]
         if extra_args:
             cmd.extend(extra_args)

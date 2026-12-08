@@ -141,37 +141,6 @@ export default class SmartAutoMove extends Extension {
     debug("extension", "SmartAutoMove extension enabled");
   }
 
-  _setupDBus() {
-    this._dbusImpl = new SmartAutoMoveService(this);
-    this._dbusExport = Gio.DBusExportedObject.wrapJSObject(DBUS_INTERFACE, this._dbusImpl);
-    this._ownerId = Gio.bus_own_name(
-      Gio.BusType.SESSION,
-      DBUS_NAME,
-      Gio.BusNameOwnerFlags.NONE,
-      () => {},
-      (connection, name) => {
-        debug("extension", `D-Bus name ${name} acquired, exporting service`);
-        this._dbusExport.export(connection, DBUS_PATH);
-      },
-      () => {
-        debug("extension", "D-Bus name lost");
-        if (this._dbusExport) this._dbusExport.unexport();
-      }
-    );
-  }
-
-  _saveState(state) {
-    // remember the exact value we write so _handleSettingChanged can ignore the
-    // asynchronous dconf echo of our own write; only genuine external edits differ
-    const json = JSON.stringify(state);
-    this._lastSavedWindows = json;
-    try {
-      this._settings.set_string("saved-windows", json);
-    } catch (e) {
-      debug("extension", `Error saving state: ${e.message}`, true);
-    }
-  }
-
   disable() {
     debug("extension", "SmartAutoMove extension disabled");
 
@@ -201,6 +170,33 @@ export default class SmartAutoMove extends Extension {
     this._dbusImpl = null;
     this._settings = null;
     this._lastSavedWindows = null;
+  }
+
+  _setupDBus() {
+    this._dbusImpl = new SmartAutoMoveService(this);
+    this._dbusExport = Gio.DBusExportedObject.wrapJSObject(DBUS_INTERFACE, this._dbusImpl);
+    this._ownerId = Gio.bus_own_name(
+      Gio.BusType.SESSION,
+      DBUS_NAME,
+      Gio.BusNameOwnerFlags.NONE,
+      () => {},
+      (connection, name) => {
+        debug("extension", `D-Bus name ${name} acquired, exporting service`);
+        this._dbusExport.export(connection, DBUS_PATH);
+      },
+      () => {
+        debug("extension", "D-Bus name lost");
+        if (this._dbusExport) this._dbusExport.unexport();
+      }
+    );
+  }
+
+  _saveState(state) {
+    // remember the exact value we write so _handleSettingChanged can ignore the
+    // asynchronous dconf echo of our own write; only genuine external edits differ
+    const json = JSON.stringify(state);
+    this._lastSavedWindows = json;
+    this._settings.set_string("saved-windows", json);
   }
 
   _syncIndicator(enabled) {

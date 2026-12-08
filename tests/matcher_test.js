@@ -21,7 +21,7 @@ function check(label, condition, detail = '') {
 }
 
 const TITLE_LONG = 'Project Management Dashboard - Q4 Report'
-const TITLE_SHORT = 'Project Manager'
+const TITLE_SHORT = 'Project Manager App'
 
 function makeMatcher(initialState = null) {
     return new WindowStateMatcher({
@@ -386,6 +386,221 @@ function occupiedSlotWorkspace(m, winid) {
     check('#55: optimal assignment pairs win 302 with slot 0 (ws 0) and win 301 with slot 1 (ws 1)',
         occupiedSlotWorkspace(m, 302) === 0 && occupiedSlotWorkspace(m, 301) === 1,
         `win301->ws=${occupiedSlotWorkspace(m, 301)} win302->ws=${occupiedSlotWorkspace(m, 302)} scores=(${score1A.toFixed(2)},${score1B.toFixed(2)} | ${score2A.toFixed(2)},${score2B.toFixed(2)})`)
+
+    m.destroy()
+}
+
+// Regression: multi-window Firefox boot storm where one window gets its exact
+// title while siblings still have 15-char "Mozilla Firefox" generic titles.
+// Siblings must remain PENDING until their real titles arrive.
+{
+    const ffSlot = (title, ws) => ({
+        occupied: null, seen: Date.now(),
+        props: {
+            wm_class: 'firefox', title, connectorPreference: ['DP-4'],
+            configs: [{
+                connector: 'DP-4', workspace: ws, minimized: false, maximized: 2,
+                relative_rect: { x: 0, y: 32, width: 1280, height: 1408 },
+            }],
+        },
+    })
+    const slot0 = ffSlot('Mythical Beginner Travelers - Google Gemini - Mozilla Firefox', 0)
+    const slot3 = ffSlot('hierophant - a khimaros Collection - Mozilla Firefox', 3)
+    const slot4 = ffSlot('Discord | #llms | Strix Halo Homelab - Mozilla Firefox', 4)
+    const m = new WindowStateMatcher({
+        initialState: [slot0, slot3, slot4],
+        config: {
+            DEFAULT_MATCH_THRESHOLD: 0.7,
+            MIN_SPECIFIC_TITLE_LENGTH: 15,
+            MIN_SCORE_SPREAD: 0.6,
+            OVERRIDES: { firefox: [{ action: 'RESTORE', threshold: 0.7 }] },
+        },
+        getMonitorCount: () => 1,
+        getMonitorGeometry: () => ({ x: 0, y: 0, width: 2560, height: 1440 }),
+        getConnectorForMonitor: () => 'DP-4',
+        getMonitorForConnector: () => 0,
+        getAvailableConnectors: () => ['DP-4'],
+    })
+
+    const now = Date.now()
+    const baseRect = { x: 640, y: 32, width: 1280, height: 1408 }
+    const ffDetails = (title) => ({
+        wm_class: 'firefox', title, monitor: 0, workspace: 0,
+        window_type: 0, skip_taskbar: false,
+        frame_rect: baseRect, minimized: false, maximized: 0, fullscreen: false, above: false,
+    })
+
+    // 401 and 402 have been idle > 500ms with "Mozilla Firefox" (15 chars)
+    m._windowStates.set(401, {
+        winid: 401, state: 'PENDING',
+        transitionTime: now - 1200, lastEventTime: now - 1100,
+        settleTimeoutId: null, targetConfig: null, details: ffDetails('Mozilla Firefox'), driftRetries: 0,
+    })
+    m._windowStates.set(402, {
+        winid: 402, state: 'PENDING',
+        transitionTime: now - 600, lastEventTime: now - 550,
+        settleTimeoutId: null, targetConfig: null, details: ffDetails('Mozilla Firefox'), driftRetries: 0,
+    })
+    // 403 arrives with exact match for slot4
+    m._windowStates.set(403, {
+        winid: 403, state: 'PENDING',
+        transitionTime: now - 100, lastEventTime: now,
+        settleTimeoutId: null, targetConfig: null,
+        details: ffDetails('Discord | #llms | Strix Halo Homelab - Mozilla Firefox'), driftRetries: 0,
+    })
+
+    m.processPendingWindows()
+
+    check('boot storm: exact match 403 restores to workspace 4',
+        occupiedSlotWorkspace(m, 403) === 4,
+        `ws=${occupiedSlotWorkspace(m, 403)}`)
+    check('boot storm: generic 15-char sibling 401 stays PENDING (not added as new)',
+        m._windowStates.get(401).state === 'PENDING',
+        `state=${m._windowStates.get(401).state}`)
+    check('boot storm: generic 15-char sibling 402 stays PENDING (not added as new)',
+        m._windowStates.get(402).state === 'PENDING',
+        `state=${m._windowStates.get(402).state}`)
+
+    // 150ms later, 401 and 402 get their real tab titles
+    m.onWindowModified(401, 'notify::title', ffDetails('hierophant - a khimaros Collection - Mozilla Firefox'))
+    m.onWindowModified(402, 'notify::title', ffDetails('Mythical Beginner Travelers - Google Gemini - Mozilla Firefox'))
+    m.processPendingWindows()
+
+    check('boot storm: 401 matches workspace 3 once real title loads',
+        occupiedSlotWorkspace(m, 401) === 3,
+        `ws=${occupiedSlotWorkspace(m, 401)}`)
+    check('boot storm: 402 matches workspace 0 once real title loads',
+        occupiedSlotWorkspace(m, 402) === 0,
+        `ws=${occupiedSlotWorkspace(m, 402)}`)
+    check('boot storm: no duplicate saved slots created',
+        m.knownWindows.length === 3,
+        `knownWindows=${m.knownWindows.length}`)
+
+    m.destroy()
+}
+
+// Regression: batch matcher must not bypass MIN_SCORE_SPREAD confidence check
+// for non-exact, non-timed-out sibling windows with >15 char loading titles.
+{
+    const ffSlot = (title, ws) => ({
+        occupied: null, seen: Date.now(),
+        props: {
+            wm_class: 'firefox', title, connectorPreference: ['DP-4'],
+            configs: [{
+                connector: 'DP-4', workspace: ws, minimized: false, maximized: 2,
+                relative_rect: { x: 0, y: 32, width: 1280, height: 1408 },
+            }],
+        },
+    })
+    const slot1 = ffSlot('Alpha Dashboard Metrics - Mozilla Firefox', 1)
+    const slot2 = ffSlot('Bravo Dashboard Metrics - Mozilla Firefox', 2)
+    const m = new WindowStateMatcher({
+        initialState: [slot1, slot2],
+        config: {
+            DEFAULT_MATCH_THRESHOLD: 0.7,
+            MIN_SPECIFIC_TITLE_LENGTH: 15,
+            MIN_SCORE_SPREAD: 0.6,
+            OVERRIDES: { firefox: [{ action: 'RESTORE', threshold: 0.7 }] },
+        },
+        getMonitorCount: () => 1,
+        getMonitorGeometry: () => ({ x: 0, y: 0, width: 2560, height: 1440 }),
+        getConnectorForMonitor: () => 'DP-4',
+        getMonitorForConnector: () => 0,
+        getAvailableConnectors: () => ['DP-4'],
+    })
+
+    const now = Date.now()
+    const ffDetails = (title) => ({
+        wm_class: 'firefox', title, monitor: 0, workspace: 0,
+        window_type: 0, skip_taskbar: false,
+        frame_rect: { x: 640, y: 32, width: 1280, height: 1408 },
+        minimized: false, maximized: 0, fullscreen: false, above: false,
+    })
+
+    m._windowStates.set(411, {
+        winid: 411, state: 'PENDING',
+        transitionTime: now - 100, lastEventTime: now,
+        settleTimeoutId: null, targetConfig: null,
+        details: ffDetails('Alpha Dashboard Metrics - Mozilla Firefox'), driftRetries: 0,
+    })
+    m._windowStates.set(412, {
+        winid: 412, state: 'PENDING',
+        transitionTime: now - 1000, lastEventTime: now - 700,
+        settleTimeoutId: null, targetConfig: null,
+        details: ffDetails('Loading Page... - Mozilla Firefox'), driftRetries: 0,
+    })
+
+    m.processPendingWindows()
+
+    check('batch gate: exact match 411 restores to workspace 1',
+        occupiedSlotWorkspace(m, 411) === 1,
+        `ws=${occupiedSlotWorkspace(m, 411)}`)
+    check('batch gate: unconfident non-timed-out sibling 412 stays PENDING',
+        m._windowStates.get(412).state === 'PENDING',
+        `state=${m._windowStates.get(412).state}`)
+
+    m.destroy()
+}
+
+// Regression: matching a known window whose saved configs are only on
+// disconnected monitors must still transition to TRACKING and not duplicate.
+{
+    const edpSlot = {
+        occupied: null,
+        seen: Date.now() - 60000,
+        props: {
+            wm_class: 'opensnitch_ui',
+            title: 'OpenSnitch Network Statistics 1.6.9',
+            configs: [{
+                connector: 'eDP-1',
+                workspace: 2,
+                minimized: false,
+                maximized: 0,
+                relative_rect: { x: 467, y: 302, width: 869, height: 630 },
+            }],
+            connectorPreference: ['eDP-1'],
+        },
+    }
+    const m = new WindowStateMatcher({
+        initialState: [edpSlot],
+        getMonitorCount: () => 1,
+        getMonitorGeometry: () => ({ x: 0, y: 0, width: 2560, height: 1440 }),
+        getConnectorForMonitor: () => 'DP-4',
+        getMonitorForConnector: () => 0,
+        getAvailableConnectors: () => ['DP-4'],
+    })
+
+    const details = {
+        wm_class: 'opensnitch_ui',
+        title: 'OpenSnitch Network Statistics 1.6.9',
+        monitor: 0,
+        workspace: 2,
+        window_type: 0,
+        skip_taskbar: false,
+        frame_rect: { x: 846, y: 421, width: 869, height: 630 },
+        minimized: false,
+        maximized: 0,
+        fullscreen: false,
+        above: false,
+    }
+    m.onWindowModified(421, 'notify::wm-class', details)
+    const ws = m._windowStates.get(421)
+
+    check('disconnected monitor match: transitions to TRACKING (not stuck PENDING)',
+        ws.state === 'TRACKING',
+        `state=${ws.state}`)
+
+    // Even after timeout elapses, processPendingWindows must not duplicate the slot
+    ws.transitionTime = Date.now() - 15000
+    ws.lastEventTime = Date.now() - 15000
+    m.processPendingWindows()
+
+    check('disconnected monitor match: no duplicate saved slot created',
+        m.knownWindows.length === 1,
+        `knownWindows=${m.knownWindows.length}`)
+    check('disconnected monitor match: new connector config recorded on existing slot',
+        m.knownWindows[0].props.configs.some((c) => c.connector === 'DP-4'),
+        `configs=${JSON.stringify(m.knownWindows[0].props.configs)}`)
 
     m.destroy()
 }

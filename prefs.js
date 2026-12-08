@@ -18,7 +18,7 @@ import {
   TitleScoreTestDialog,
   SavedWindowDetailsDialog,
   createDbusProxy,
-} from "./lib/prefs-dialogs.js";
+} from "./prefs/dialogs.js";
 
 const DEFAULT_PREFS_WIDTH = 1040;
 const DEFAULT_PREFS_HEIGHT = 700;
@@ -40,14 +40,14 @@ function makeStringContentProvider(text) {
 
 function getRowWidget(cellChild) {
   // Gtk.ColumnView hierarchy: rowWidget -> cellWidget -> cellChild
-  return cellChild?.get_parent?.()?.get_parent?.() || cellChild;
+  return cellChild.get_parent()?.get_parent() || cellChild;
 }
 
 const SavedWindowItem = GObject.registerClass(
   { GTypeName: "SAMSavedWindowItem" },
   class SavedWindowItem extends GObject.Object {
-    _init(data) {
-      super._init();
+    constructor(data) {
+      super();
       this.data = data;
     }
   },
@@ -56,8 +56,8 @@ const SavedWindowItem = GObject.registerClass(
 const OverrideRuleItem = GObject.registerClass(
   { GTypeName: "SAMOverrideRuleItem" },
   class OverrideRuleItem extends GObject.Object {
-    _init(data) {
-      super._init();
+    constructor(data) {
+      super();
       this.data = data;
     }
   },
@@ -80,7 +80,7 @@ function widenPreferencesPage(page, maxSize = WIDE_CLAMP_MAX_SIZE, tightening = 
       node.set_tightening_threshold(tightening);
       return;
     }
-    let child = node.get_first_child?.();
+    let child = node.get_first_child();
     while (child) {
       queue.push(child);
       child = child.get_next_sibling();
@@ -104,10 +104,11 @@ export default class SAMPreferences extends ExtensionPreferences {
     setDebugEnabled(settings.get_boolean(Common.SETTINGS_KEY_DEBUG_LOGGING));
     window.set_default_size(DEFAULT_PREFS_WIDTH, DEFAULT_PREFS_HEIGHT);
 
+    const display = Gdk.Display.get_default();
     const cssProvider = new Gtk.CssProvider();
     cssProvider.load_from_string(DND_CSS);
     Gtk.StyleContext.add_provider_for_display(
-      Gdk.Display.get_default(),
+      display,
       cssProvider,
       Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
@@ -133,6 +134,8 @@ export default class SAMPreferences extends ExtensionPreferences {
     widenPreferencesPage(overridesPage);
 
     this._signalHandlers = { overrides: null, savedWindows: null };
+    this._cleanupTimeoutId = null;
+    this._saveIdleId = null;
 
     // GENERAL
     Common.SETTINGS_CONFIG.forEach((c) => {
@@ -152,6 +155,14 @@ export default class SAMPreferences extends ExtensionPreferences {
     this._setupOverridesPage(builder, settings, window);
 
     window.connect("close-request", () => {
+      if (this._cleanupTimeoutId) {
+        GLib.Source.remove(this._cleanupTimeoutId);
+        this._cleanupTimeoutId = null;
+      }
+      if (this._saveIdleId) {
+        GLib.Source.remove(this._saveIdleId);
+        this._saveIdleId = null;
+      }
       if (this._signalHandlers.savedWindows) {
         settings.disconnect(this._signalHandlers.savedWindows);
         this._signalHandlers.savedWindows = null;
@@ -160,6 +171,7 @@ export default class SAMPreferences extends ExtensionPreferences {
         settings.disconnect(this._signalHandlers.overrides);
         this._signalHandlers.overrides = null;
       }
+      Gtk.StyleContext.remove_provider_for_display(display, cssProvider);
       return false;
     });
   }
@@ -373,7 +385,12 @@ export default class SAMPreferences extends ExtensionPreferences {
         doCleanup();
         return;
       }
-      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+      if (this._cleanupTimeoutId) {
+        GLib.Source.remove(this._cleanupTimeoutId);
+        this._cleanupTimeoutId = null;
+      }
+      this._cleanupTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+        this._cleanupTimeoutId = null;
         doCleanup();
         return GLib.SOURCE_REMOVE;
       });
@@ -736,7 +753,12 @@ export default class SAMPreferences extends ExtensionPreferences {
   }
 
   _saveOverrides(settings, overrides, suppressReload = false) {
-    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+    if (this._saveIdleId) {
+      GLib.Source.remove(this._saveIdleId);
+      this._saveIdleId = null;
+    }
+    this._saveIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+      this._saveIdleId = null;
       if (suppressReload && this._signalHandlers.overrides) {
         settings.block_signal_handler(this._signalHandlers.overrides);
       }

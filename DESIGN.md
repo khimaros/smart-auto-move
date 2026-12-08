@@ -17,7 +17,7 @@ has already settled.
   matching (with regex overrides, per-app delays, and Hungarian batch assignment), and operation generation; pure logic, host-testable via gjs
 - `lib/hungarian.js` -- pure Kuhn-Munkres minimum-cost bipartite assignment for multi-window matching
 - `lib/window-state.js` -- property lists and window tracking policy helpers
-- `lib/prefs-dialogs.js` -- GTK4/Adw chooser, manual rule editor, and title score tester dialogs
+- `prefs/dialogs.js` -- GTK4/Adw chooser, manual rule editor, title score tester, and saved window details dialogs
 
 ## window state machine
 
@@ -40,7 +40,7 @@ by `processPendingWindows` on a 200ms timer):
 - exact match (non-empty title and wm_class equal to an unoccupied slot):
   decide immediately. this is the fast path for apps with stable generic
   titles like Calculator.
-- specific title (length >= MIN_SPECIFIC_TITLE_LENGTH): decide after
+- specific title (length > MIN_SPECIFIC_TITLE_LENGTH): decide after
   SETTLE_IDLE_TIMEOUT of event silence, or after SETTLE_MAX_WAIT with a
   shorter idle requirement.
 - generic title while unoccupied same-class slots exist: wait for the title

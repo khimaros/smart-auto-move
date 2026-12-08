@@ -10,6 +10,7 @@ build:
 		--extra-source=common.js \
 		--extra-source=migrations.js \
 		--extra-source=lib/ \
+		--extra-source=prefs/ \
 		--extra-source=ui/ \
 		-o build/
 	zip -d build/$(UUID).shell-extension.zip lib/dbus.js
